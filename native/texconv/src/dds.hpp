@@ -1,0 +1,34 @@
+#pragma once
+#include "common.hpp"
+#include <memory>
+namespace tc {
+enum class SourceCodec { BC1, BC2, BC3, RGB24, RGBA32, ASTC4, ASTC6, ASTC8, ASTC10 };
+struct Level {uint32_t w{},h{},pitch{}; uint64_t offset{},bytes{};};
+class MappedFile {
+  const Byte* ptr_{};
+  size_t size_{};
+  std::vector<Byte> fallback_;
+#if defined(__unix__) || defined(__APPLE__)
+  bool mapped_=false;
+#endif
+public:
+  explicit MappedFile(const std::filesystem::path& path);
+  ~MappedFile();
+  MappedFile(const MappedFile&)=delete;
+  MappedFile& operator=(const MappedFile&)=delete;
+  const Byte* data()const{return ptr_;}
+  size_t size()const{return size_;}
+};
+struct DDS {
+  MappedFile data;
+  SourceCodec codec{};
+  std::vector<Level> levels;
+  int rbyte{},gbyte{},bbyte{},abyte{-1};
+  explicit DDS(const std::filesystem::path& p,int astc_override=0);
+};
+using BCColorDecoder=void(*)(const Byte*,Pixel*,bool);
+void decode_bc_color_scalar(const Byte* color,Pixel* dst,bool force4);
+void decode_source_block(const DDS& file,const Level& level, uint32_t bx,uint32_t by,
+                         Pixel* block,BCColorDecoder color,void* astc_worker,bool flip_rows);
+int source_footprint(SourceCodec codec);
+}

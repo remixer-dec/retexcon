@@ -1,0 +1,10 @@
+.cache/
+src/.gradle/
+src/build/
+src/app/build/
+src/app/src/main/assets/
+src/texture-core/src/main/jniLibs/armeabi-v7a/libtexture_lab.so
+src/local.properties
+node_modules/
+dist/
+.token
