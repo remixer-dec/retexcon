@@ -64,6 +64,14 @@ data class RenderMemoryStats(
     val comparisonFramebufferBytes: Long,
     val uploadMs: Long,
     val drawMs: Long,
+    // Render-stage breakdown so encode/render wall time is attributable:
+    // sceneMs/comparisonMs are the offscreen draws plus glReadPixels (the real
+    // GL scene work), memoryMs is Debug.getMemoryInfo sampling + sleeps, and
+    // pngMs is the scene PNG encode. renderMs = the rest + these.
+    val sceneMs: Long = 0,
+    val comparisonMs: Long = 0,
+    val memoryMs: Long = 0,
+    val pngMs: Long = 0,
 )
 
 data class LabResult(
@@ -72,6 +80,8 @@ data class LabResult(
     val similarity: SimilarityMetrics,
     val accuracy: AccuracyMode,
     val elapsedMs: Long,
+    val renderMs: Long,
+    val similarityMs: Long,
 )
 
 data class OriginalResult(
@@ -138,14 +148,18 @@ class TextureLabEngine(context: android.content.Context) : AutoCloseable {
         instances: Int = 1,
         zoom: Float = 1f,
         accuracy: AccuracyMode = AccuracyMode.GLOBAL,
+        options: com.remixer_dec.texture.core.ReencodeOptions = com.remixer_dec.texture.core.ReencodeOptions(),
     ): Future<LabResult> =
         executor.submit<LabResult> {
             require(instances in INSTANCE_COUNTS && zoom in ZOOM_LEVELS) { "scene parameters are unsupported" }
             val started = System.nanoTime()
-            val processed = processor.process(bytes, selectionIndex, targetId)
+            val processed = processor.process(bytes, selectionIndex, targetId, options)
             val activeRenderer = renderer.get()
                 ?: throw IllegalStateException("OpenGL renderer is unavailable; keep Texture Lab open")
+            val renderStarted = System.nanoTime()
             val frame = activeRenderer.renderAndCapture(processed.reencoded.texture, instances, zoom, accuracy)
+            val renderMs = (System.nanoTime() - renderStarted) / 1_000_000L
+            val renderCompleted = System.nanoTime()
             val rendered = com.remixer_dec.texture.core.RgbaImage(
                 frame.comparisonWidth,
                 frame.comparisonHeight,
@@ -156,12 +170,16 @@ class TextureLabEngine(context: android.content.Context) : AutoCloseable {
             } else {
                 processed.reference
             }
+            val similarity = Similarity.compare(reference, rendered)
+            val similarityMs = (System.nanoTime() - renderCompleted) / 1_000_000L
             LabResult(
                 processing = processed,
                 frame = frame,
-                similarity = Similarity.compare(reference, rendered),
+                similarity = similarity,
                 accuracy = accuracy,
                 elapsedMs = (System.nanoTime() - started) / 1_000_000L,
+                renderMs = renderMs,
+                similarityMs = similarityMs,
             )
         }
 

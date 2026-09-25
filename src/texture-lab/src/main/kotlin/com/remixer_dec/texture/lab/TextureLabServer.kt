@@ -1,6 +1,7 @@
 package com.remixer_dec.texture.lab
 
 import android.provider.DocumentsContract
+import com.remixer_dec.texture.core.ReencodeOptions
 import com.remixer_dec.texture.core.ReencodeTarget
 import com.remixer_dec.texture.core.TextureSelection
 import java.io.BufferedOutputStream
@@ -205,6 +206,19 @@ class TextureLabServer(
         if (targets.none { it.id == targetId }) {
             throw ApiFailure(400, "TARGET_UNAVAILABLE", "reencode target is unavailable")
         }
+        val target = targets.first { it.id == targetId }
+        val mode = query["mode"]?.lowercase() ?: "raw"
+        if (mode !in target.modes) {
+            throw ApiFailure(400, "INVALID_MODE", "mode must be one of ${target.modes.joinToString("/")}")
+        }
+        val threads = when (val raw = query["threads"]?.lowercase()) {
+            null, "", "auto" -> 0
+            else -> raw.toIntOrNull() ?: throw ApiFailure(400, "INVALID_THREADS", "threads must be auto or a number")
+        }
+        if (threads !in target.threads) {
+            throw ApiFailure(400, "INVALID_THREADS", "threads must be one of ${target.threads.map { if (it == 0) "auto" else "$it" }.joinToString("/")}")
+        }
+        val options = ReencodeOptions(mode = mode, threads = threads)
         val instances = query["instances"]?.toIntOrNull() ?: 1
         if (instances !in TextureLabEngine.INSTANCE_COUNTS) {
             throw ApiFailure(400, "INVALID_INSTANCES", "instances must be 1, 1000, 10000, or 100000")
@@ -218,7 +232,7 @@ class TextureLabServer(
         } catch (error: IllegalArgumentException) {
             throw ApiFailure(400, "INVALID_ACCURACY", error.message ?: "accuracy must be global or zoomed")
         }
-        return TextureLabJobManager.Request(source, selectionIndex, targetId, instances, zoom, accuracy)
+        return TextureLabJobManager.Request(source, selectionIndex, targetId, instances, zoom, accuracy, options)
     }
 
     private fun queueJob(source: ByteArray, query: Map<String, String>): Response {
@@ -299,6 +313,7 @@ class TextureLabServer(
             request.instances,
             request.zoom,
             request.accuracy,
+            request.options,
         )
         val result = try {
             future.get(RENDER_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -356,6 +371,23 @@ class TextureLabServer(
                 "renderer" to jsonMap(result.frame.renderer),
                 "memory" to memoryJson(result.frame.memory),
                 "elapsed_ms" to result.elapsedMs.toString(),
+                "decode_ms" to result.processing.decodeMs.toString(),
+                "encode_ms" to result.processing.encodeMs.toString(),
+                "render_ms" to result.renderMs.toString(),
+                "similarity_ms" to result.similarityMs.toString(),
+                "timing" to jsonObject(
+                    "total_ms" to result.elapsedMs.toString(),
+                    "decode_ms" to result.processing.decodeMs.toString(),
+                    "encode_ms" to result.processing.encodeMs.toString(),
+                    "render_ms" to result.renderMs.toString(),
+                    "render_upload_ms" to result.frame.memory.uploadMs.toString(),
+                    "render_scene_ms" to result.frame.memory.sceneMs.toString(),
+                    "render_comparison_ms" to result.frame.memory.comparisonMs.toString(),
+                    "render_draw_ms" to result.frame.memory.drawMs.toString(),
+                    "render_memory_snapshot_ms" to result.frame.memory.memoryMs.toString(),
+                    "render_png_ms" to result.frame.memory.pngMs.toString(),
+                    "similarity_ms" to result.similarityMs.toString(),
+                ),
                 "screenshot_url" to jsonString("/v1/results/$id/screenshot.png"),
         )
     }
@@ -417,7 +449,12 @@ class TextureLabServer(
         "mip_count" to selection.mipCount.toString(),
         "source_format" to jsonString(selection.sourceFormat),
         "targets" to jsonArray(targets.map { target ->
-            jsonObject("id" to jsonString(target.id), "label" to jsonString(target.label))
+            jsonObject(
+                "id" to jsonString(target.id),
+                "label" to jsonString(target.label),
+                "modes" to jsonArray(target.modes.map(::jsonString)),
+                "threads" to jsonArray(target.threads.map { if (it == 0) jsonString("auto") else jsonString(it.toString()) }),
+            )
         }),
     )
 

@@ -264,6 +264,59 @@ def main():
     disguised+=4*(bytes.fromhex('fcfdffffffffffff')+b'\x10\x10'*4)
     files=run(bytes(disguised),('--input-codec','astc-4x4','--flip-source-block-rows'))
     verify(files,[(8,8)])
+    # Soft strict path: single-footprint ASTC request must emit a well-formed
+    # file through the strict policy (direct-or-full per block) without changing
+    # the output layout. BC1 cutout/three-colour blocks fall back as usual.
+    for policy in ('direct','strict'):
+        with tempfile.TemporaryDirectory() as temp:
+            d=pathlib.Path(temp);source=d/'strict.dds';source.write_bytes(make_dds(17,9,codec='BC1'))
+            dest=d/'out';dest.mkdir()
+            proc=subprocess.run([EXE,str(source),'--out-dir',str(dest),'--threads','1','--mips','top',
+                                 '--targets','astc4x4','--mode','soft','--soft-policy',policy],
+                                capture_output=True,text=True)
+            assert proc.returncode==0,(policy,proc.stderr)
+            payload=(dest/'strict.astc4x4.astc').read_bytes()
+            assert payload[:4]==bytes.fromhex('13aba15c'),policy
+            assert len(payload)==16+((17+3)//4)*((9+3)//4)*16,policy
+    # Transcode path: the optional search-free lossy mode must emit the same
+    # layout as the other modes and handle generated mips (no compressed source)
+    # without the full encoder. BC1 cutout and BC3 alpha blocks drive the derived
+    # pack, so a mixed BC3 source is the useful case.
+    with tempfile.TemporaryDirectory() as temp:
+        d=pathlib.Path(temp);source=d/'transcode.dds';source.write_bytes(make_dds(17,9,codec='BC3'))
+        for mips,count in (('top',1),('all',5)):
+            dest=d/f'out_{mips}';dest.mkdir()
+            proc=subprocess.run([EXE,str(source),'--out-dir',str(dest),'--threads','1','--mips',mips,
+                                 '--targets','astc4x4','--mode','transcode'],
+                                capture_output=True,text=True)
+            assert proc.returncode==0,(mips,proc.stderr)
+            payload=(dest/('transcode.astc4x4.astc' if mips=='top' else 'transcode.m00.astc4x4.astc')).read_bytes()
+            assert payload[:4]==bytes.fromhex('13aba15c'),mips
+            assert len(payload)==16+((17+3)//4)*((9+3)//4)*16,mips
+    # Phase 0 per-block CSV. Only compiled into a RETEXCON_DIAGNOSTICS build; a
+    # release build must refuse --diagnostics rather than silently ignore it.
+    diag_header=('asset,mip,bx,by,source_codec,path,astc_mode,rgb_sse,alpha_sse,'
+                 'coverage_mismatch,full_rgb_sse,full_alpha_sse,elapsed_ns,fallback_reason')
+    with tempfile.TemporaryDirectory() as temp:
+        d=pathlib.Path(temp);source=d/'diag.dds';source.write_bytes(make_dds(9,7,codec='BC3'))
+        dest=d/'out';dest.mkdir();csv=d/'diag.csv'
+        proc=subprocess.run([EXE,str(source),'--out-dir',str(dest),'--threads','2','--mips','top',
+                             '--targets','astc4x4','--mode','soft','--diagnostics',str(csv)],
+                            capture_output=True,text=True)
+        if os.getenv('RETEXCON_DIAGNOSTICS'):
+            assert proc.returncode==0,proc.stderr
+            lines=csv.read_text().splitlines()
+            assert lines[0]==diag_header,lines[0]
+            assert len(lines)==1+((9+3)//4)*((7+3)//4),(len(lines),lines)
+            for row in lines[1:]:
+                cols=row.split(',')
+                assert len(cols)==14,(row,)
+                assert cols[4]=='BC3' and cols[5] in ('direct','fallback','strict-full'),row
+                assert cols[13] in ('none','edge','three_color','alpha_binary','alpha_multilevel'),row
+        else:
+            assert proc.returncode!=0,proc.stderr
+            assert 'RETEXCON_DIAGNOSTICS' in proc.stderr,proc.stderr
+            assert not csv.exists()
     if os.getenv('RETEXCON_SLOW_TESTS'):
         w=h=512;disguised=bytearray(make_dds(w,h,codec='BC3')[:128])
         disguised+=((w+3)//4)*((h+3)//4)*(bytes.fromhex('fcfdffffffffffff')+b'\x77\x77'*4)

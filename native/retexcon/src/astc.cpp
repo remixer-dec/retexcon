@@ -96,7 +96,7 @@ AstcWorker::~AstcWorker(){if(!p)return;
 #endif
   delete p;
 }
-void astc_encode_tile(AstcWorker& w,const Pixel* rgba,uint32_t width,uint32_t height,int block,Byte* out,size_t len){
+void astc_encode_tile(AstcWorker& w,const Pixel* rgba,uint32_t width,uint32_t height,int block,Byte* out,size_t len,bool sparse_dual){
   size_t expected=size_t(ceildiv(width,block))*ceildiv(height,block)*16;
   if(len<expected)throw Error("internal ASTC destination buffer too small");
 #ifdef RETEXCON_ARM_ASTC
@@ -125,7 +125,7 @@ void astc_encode_tile(AstcWorker& w,const Pixel* rgba,uint32_t width,uint32_t he
       for(int row=0;row<block;row++)for(int column=0;column<block;column++)
         pixels[row*block+column]=rgba[size_t(std::min(top+row,height-1))*width+std::min(left+column,width-1)];
     }
-    native_astc_encode_block(pixels,block,w.p->quality,out+(block_row*blocks_x+block_column)*16);
+    native_astc_encode_block(pixels,block,w.p->quality,out+(block_row*blocks_x+block_column)*16,sparse_dual);
   }
 }
 void astc_decode_tile(AstcWorker& w,const Byte* input,uint32_t width,uint32_t height,int block,Pixel* rgba){

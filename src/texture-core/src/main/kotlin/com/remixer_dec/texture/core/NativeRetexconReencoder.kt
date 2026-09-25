@@ -20,7 +20,7 @@ class NativeRetexconReencoder(context: Context) : TextureReencoder {
         val targets = TARGETS.toMutableList()
         if (NativeRetexcon.hasArmAstc) targets += ARM_TARGETS
         if (decodeSource(ddsBytes, selection).pixels.hasAlpha()) targets += RGBA4444_TARGET
-        return targets.map { ReencodeTarget(it.id, it.label) }
+        return targets.map { ReencodeTarget(it.id, it.label, it.modes, it.threads) }
     }
 
     override fun decodeSource(ddsBytes: ByteArray, selection: TextureSelection): RgbaImage =
@@ -57,6 +57,7 @@ class NativeRetexconReencoder(context: Context) : TextureReencoder {
         ddsBytes: ByteArray,
         selection: TextureSelection,
         target: ReencodeTarget,
+        options: ReencodeOptions,
     ): ReencodedTexture {
         require(selection.index == 0) { "retexcon supports one ordinary 2D DDS surface" }
         if (target.id == RGBA4444_TARGET.id) {
@@ -76,8 +77,9 @@ class NativeRetexconReencoder(context: Context) : TextureReencoder {
         }
         val nativeTarget = (TARGETS + ARM_TARGETS).firstOrNull { it.id == target.id }
             ?: throw IllegalArgumentException("unknown retexcon target")
+        val request = reencodeRequest(nativeTarget, options)
         val levels = withTemporaryDds(ddsBytes) { file ->
-            NativeRetexcon.convert(file.absolutePath, nativeTarget.nativeIndex, QUALITY_BALANCED)
+            NativeRetexcon.convert(file.absolutePath, request, QUALITY_BALANCED)
         }
         return ReencodedTexture(
             texture = GpuTexture(nativeTarget.format, levels),
@@ -87,9 +89,37 @@ class NativeRetexconReencoder(context: Context) : TextureReencoder {
                 "encoder" to implementationName,
                 "astc_backend" to nativeTarget.backend,
                 "quality" to "balanced",
+                "mode" to reinterpretMode(nativeTarget, options),
+                "threads" to (if (options.threads == 0) "auto" else options.threads.toString()),
                 "generated_missing_mips" to "true",
             ),
         )
+    }
+
+    // Pack the format, ASTC mode and thread count into the ABI 2 request the JNI
+    // and hot-swap plugin decode with rtc::reencode_spec_from_request.
+    private fun reencodeRequest(target: Target, options: ReencodeOptions): Int {
+        val mode = when (reinterpretMode(target, options)) {
+            "guided" -> 1
+            "transcode" -> 2
+            else -> 0
+        }
+        val threadCode = when (options.threads) {
+            1 -> 1
+            2 -> 2
+            4 -> 3
+            8 -> 4
+            else -> 0
+        }
+        val backend = if (target.backend == "arm") 1 else 0
+        return (target.formatIndex and 0xf) or (mode shl 4) or (threadCode shl 6) or (backend shl 9)
+    }
+
+    // Arm targets and non-4x4 footprints only accept the raw full encoder; the
+    // Soft/Transcode pathways are 4x4 native-only.
+    private fun reinterpretMode(target: Target, options: ReencodeOptions): String {
+        if (target.backend == "arm" || "guided" !in target.modes) return "raw"
+        return if (options.mode in target.modes) options.mode else "raw"
     }
 
     private inline fun <T> withTemporaryDds(bytes: ByteArray, operation: (File) -> T): T {
@@ -179,31 +209,31 @@ class NativeRetexconReencoder(context: Context) : TextureReencoder {
     private data class Target(
         val id: String,
         val label: String,
-        val nativeIndex: Int,
+        val formatIndex: Int,
         val format: GpuFormat,
         val backend: String = "native",
+        val modes: List<String> = listOf("raw"),
+        val threads: List<Int> = THREADS,
     )
 
     private companion object {
         const val QUALITY_BALANCED = 1
+        val THREADS = listOf(0, 1, 2, 4, 8)
+        val ASTC4_MODES = listOf("raw", "guided", "transcode")
         val SUPPORTED_SOURCE_FORMATS = setOf("DXT1", "DXT3", "DXT5", "RGB24", "RGB32")
         val TARGETS = listOf(
-            Target("astc-4x4", "ASTC 4×4", 0, GpuFormat("ASTC 4×4 RGBA", 0x93B0, true, 4, 4)),
+            Target("astc-4x4", "ASTC 4×4", 0, GpuFormat("ASTC 4×4 RGBA", 0x93B0, true, 4, 4), modes = ASTC4_MODES),
             Target("astc-6x6", "ASTC 6×6", 1, GpuFormat("ASTC 6×6 RGBA", 0x93B4, true, 6, 6)),
             Target("astc-8x8", "ASTC 8×8", 2, GpuFormat("ASTC 8×8 RGBA", 0x93B7, true, 8, 8)),
             Target("astc-10x10", "ASTC 10×10", 3, GpuFormat("ASTC 10×10 RGBA", 0x93BB, true, 10, 10)),
             Target("etc2-rgb8a1", "ETC2 RGB8A1", 4, GpuFormat("ETC2 RGB8A1", 0x9276, true, 4, 4)),
             Target("etc1-rgb8", "ETC1 RGB8", 5, GpuFormat("ETC1 RGB8", 0x8D64, true, 4, 4)),
-            Target("astc-4x4-1t", "ASTC 4×4 (1 thread)", 10, GpuFormat("ASTC 4×4 RGBA (1 thread)", 0x93B0, true, 4, 4)),
-            Target("astc-4x4-mt", "ASTC 4×4 (multi-thread)", 11, GpuFormat("ASTC 4×4 RGBA (multi-thread)", 0x93B0, true, 4, 4)),
         )
         val ARM_TARGETS = listOf(
-            Target("astc-4x4-arm", "ASTC 4×4 (Arm)", 6, GpuFormat("ASTC 4×4 RGBA (Arm)", 0x93B0, true, 4, 4), "arm"),
-            Target("astc-6x6-arm", "ASTC 6×6 (Arm)", 7, GpuFormat("ASTC 6×6 RGBA (Arm)", 0x93B4, true, 6, 6), "arm"),
-            Target("astc-8x8-arm", "ASTC 8×8 (Arm)", 8, GpuFormat("ASTC 8×8 RGBA (Arm)", 0x93B7, true, 8, 8), "arm"),
-            Target("astc-10x10-arm", "ASTC 10×10 (Arm)", 9, GpuFormat("ASTC 10×10 RGBA (Arm)", 0x93BB, true, 10, 10), "arm"),
-            Target("astc-4x4-arm-1t", "ASTC 4×4 (Arm, 1 thread)", 12, GpuFormat("ASTC 4×4 RGBA (Arm, 1 thread)", 0x93B0, true, 4, 4), "arm"),
-            Target("astc-4x4-arm-mt", "ASTC 4×4 (Arm, multi-thread)", 13, GpuFormat("ASTC 4×4 RGBA (Arm, multi-thread)", 0x93B0, true, 4, 4), "arm"),
+            Target("astc-4x4-arm", "ASTC 4×4 (Arm)", 0, GpuFormat("ASTC 4×4 RGBA (Arm)", 0x93B0, true, 4, 4), "arm"),
+            Target("astc-6x6-arm", "ASTC 6×6 (Arm)", 1, GpuFormat("ASTC 6×6 RGBA (Arm)", 0x93B4, true, 6, 6), "arm"),
+            Target("astc-8x8-arm", "ASTC 8×8 (Arm)", 2, GpuFormat("ASTC 8×8 RGBA (Arm)", 0x93B7, true, 8, 8), "arm"),
+            Target("astc-10x10-arm", "ASTC 10×10 (Arm)", 3, GpuFormat("ASTC 10×10 RGBA (Arm)", 0x93BB, true, 10, 10), "arm"),
         )
         val RGBA4444_TARGET = Target(
             "etc1-rgba4444",

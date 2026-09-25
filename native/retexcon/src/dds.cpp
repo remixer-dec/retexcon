@@ -160,4 +160,38 @@ void decode_source_block(const DDS& file,const Level& l,uint32_t bx,uint32_t by,
   astc_decode_block(astc_worker,ptr,fp,dst);
   if(flip_rows){for(int y=0;y<fp/2;y++)for(int x=0;x<fp;x++)std::swap(dst[y*fp+x],dst[(fp-1-y)*fp+x]);}
 }
+AlphaClass classify_bc_alpha(SourceCodec codec,const Byte* block,Byte* constant){
+  bool opaque=true,binary=true,same=true;
+  uint8_t first=0;
+  if(codec==SourceCodec::BC2){
+    // Fully-opaque BC2 (all sixteen nibbles 15) is the common case and is
+    // decided from the two words without expanding any values.
+    if((u32(block)|u32(block+4))==0xFFFFFFFFu)return AlphaClass::Opaque;
+    for(int i=0;i<16;i++){
+      const uint8_t value=uint8_t((((block[i/2]>>(4*(i%2)))&15))*17);
+      if(i==0)first=value;
+      opaque&=(value==255);
+      binary&=(value==0||value==255);
+      same&=(value==first);
+      if(!opaque&&!binary&&!same)return AlphaClass::Multilevel;
+    }
+  }else if(codec==SourceCodec::BC3){
+    Byte palette[8]{block[0],block[1],0,0,0,0,0,0};
+    if(block[0]>block[1])for(int i=2;i<8;i++)palette[i]=Byte(((8-i)*int(block[0])+(i-1)*int(block[1]))/7);
+    else{for(int i=2;i<6;i++)palette[i]=Byte(((6-i)*int(block[0])+(i-1)*int(block[1]))/5);palette[6]=0;palette[7]=255;}
+    uint64_t bits=0;for(int k=0;k<6;k++)bits|=uint64_t(block[2+k])<<(8*k);
+    for(int i=0;i<16;i++){
+      const uint8_t value=palette[(bits>>(3*i))&7u];
+      if(i==0)first=value;
+      opaque&=(value==255);
+      binary&=(value==0||value==255);
+      same&=(value==first);
+      if(!opaque&&!binary&&!same)return AlphaClass::Multilevel;
+    }
+  }else return AlphaClass::Multilevel;
+  if(opaque)return AlphaClass::Opaque;
+  if(same){if(constant)*constant=first;return AlphaClass::Constant;}
+  if(binary)return AlphaClass::Binary;
+  return AlphaClass::Multilevel;
+}
 }

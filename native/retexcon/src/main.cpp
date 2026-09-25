@@ -6,6 +6,10 @@ namespace {
 void help(){std::cout<<R"(retexcon v0.2 — DDS to ASTC 4/6/8/10 + ETC2 RGB8A1 + ETC1
 Usage: retexcon input.dds [--out-dir DIR] [--mips all|top] [--quality fast|balanced|best]
   [--threads N|auto] [--memory-mib N] [--cpu auto|scalar|ssse3|neon] [--force]
+  [--targets astc|astc4x4,astc6x6,astc8x8,astc10x10,etc2a1,etc1|all]
+  [--mode soft|convert|transcode]
+  [--soft-policy direct|strict] [--sparse 0|1]
+  [--diagnostics FILE]
   [--input-codec astc-4x4|astc-6x6|astc-8x8|astc-10x10]
   [--flip-source-block-rows]
 Defaults to all DDS mip levels and native fitted ASTC; Arm is optional for expanded mode support.
@@ -38,8 +42,46 @@ int main(int argc,char** argv){
         if(val=="all")o.all_mips=true;
         else if(val=="top")o.all_mips=false;
         else throw rtc::Error("--mips expected all or top");
+      } else if(arg=="--targets"){
+        unsigned mask=0;
+        size_t start=0;
+        while(start<=val.size()){
+          const size_t comma=val.find(',',start);
+          const std::string token=val.substr(start,comma==std::string::npos?std::string::npos:comma-start);
+          if(token=="astc")mask|=0x0fu;
+          else if(token=="etc")mask|=0x30u;
+          else if(token=="all")mask|=0x3fu;
+          else if(token=="astc4x4")mask|=1u<<0;
+          else if(token=="astc6x6")mask|=1u<<1;
+          else if(token=="astc8x8")mask|=1u<<2;
+          else if(token=="astc10x10")mask|=1u<<3;
+          else if(token=="etc2a1")mask|=1u<<4;
+          else if(token=="etc1")mask|=1u<<5;
+          else throw rtc::Error("--targets unknown format: "+token);
+          if(comma==std::string::npos)break;
+          start=comma+1;
+        }
+        if(!mask)throw rtc::Error("--targets selected no formats");
+        o.target_mask=mask;
       } else if(arg=="--threads")o.threads=val=="auto"?0:parse_positive(val,"--threads");
       else if(arg=="--memory-mib")o.memory_mib=parse_positive(val,"--memory-mib");
+      else if(arg=="--mode"){
+        if(val=="soft")o.mode=rtc::ReencodeMode::Soft;
+        else if(val=="convert")o.mode=rtc::ReencodeMode::Convert;
+        else if(val=="transcode")o.mode=rtc::ReencodeMode::Transcode;
+        else throw rtc::Error("--mode expected soft, convert or transcode");
+      }
+      else if(arg=="--soft-policy"){
+        if(val=="direct")o.soft_policy=rtc::SoftPolicy::Direct;
+        else if(val=="strict")o.soft_policy=rtc::SoftPolicy::Strict;
+        else throw rtc::Error("--soft-policy expected direct or strict");
+      }
+      else if(arg=="--sparse"){
+        if(val=="1"||val=="on")o.sparse_dual=true;
+        else if(val=="0"||val=="off")o.sparse_dual=false;
+        else throw rtc::Error("--sparse expected 0 or 1");
+      }
+      else if(arg=="--diagnostics")o.diagnostics_csv=val;
       else if(arg=="--cpu")o.cpu=val;
       else if(arg=="--input-codec"){
         if(val=="astc-4x4")o.source_astc=4;

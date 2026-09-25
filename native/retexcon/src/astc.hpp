@@ -22,7 +22,7 @@ struct AstcWorker {
   Private* p{};
 };
 void astc_encode_tile(AstcWorker& w,const Pixel* rgba,uint32_t width,uint32_t height,
-                      int block,Byte* out,size_t out_size);
+                      int block,Byte* out,size_t out_size,bool sparse_dual=true);
 void astc_decode_block(void* worker,const Byte* input,int block,Pixel* rgba);
 // Source ASTC mip: decode a tile of contiguous compressed block rows once.
 // width/height are padded to full source footprints (<=120). Output stride=width.

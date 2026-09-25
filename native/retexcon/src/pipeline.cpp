@@ -5,14 +5,17 @@
 #include "dds.hpp"
 #include "etc.hpp"
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cerrno>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #include <fcntl.h>
@@ -92,6 +95,9 @@ struct Output {
 };
 void cleanup(std::vector<Output>& all){for(auto& o:all){if(o.fd>=0){::close(o.fd);o.fd=-1;}
     if(!o.temp.empty()){std::error_code ec;fs::remove(o.temp,ec);}}}
+#ifdef RETEXCON_DIAGNOSTICS
+struct DiagRow {uint32_t mip,bx,by;std::string line;};
+#endif
 struct Scratch {
   alignas(64) std::array<Pixel,TILE*TILE> pixels{};
   alignas(64) std::array<Pixel,10*10> src{};
@@ -100,6 +106,22 @@ struct Scratch {
   // Bounded 64-bit color sums for generated mipmaps; never an image-wide RGBA buffer.
   alignas(64) std::array<std::array<uint64_t,4>,TILE*TILE> mip_sums{};
   uint64_t decode_ns=0,astc_ns=0,etc_ns=0;
+  // Phase 2 (PATHWAY.md) compressed-source counters.
+  uint64_t direct_accept=0,direct_fallback=0;
+  // Transcode-mode blocks that needed the fixed pixel-derived pack instead of an
+  // exact palette transcode (BC1 cut-out, BC2/BC3 binary/multilevel alpha, and
+  // every generated-mip block).
+  uint64_t transcode_derived=0;
+  // Phase 3 (PATHWAY.md) strict policy outcomes among eligible accepted blocks.
+  uint64_t strict_direct=0,strict_full=0;
+#ifdef RETEXCON_DIAGNOSTICS
+  // Phase 0 (PATHWAY.md) diagnostics. Compiled out of the release build so the
+  // encoder pays no per-block timing, scoring or sampling cost.
+  uint64_t diag_blocks=0,diag_eligible=0,diag_constant=0;
+  uint64_t fb_edge=0,fb_three_color=0,fb_alpha_binary=0,fb_alpha_multilevel=0;
+  std::array<uint64_t,2048> mode_hist{};
+  std::vector<DiagRow> diag_rows;
+#endif
 };
 static_assert(alignof(Scratch)>=64);
 struct Worker {
@@ -223,11 +245,11 @@ void write_tile(const DDS& file,const Level& level,const std::array<Output*,6>& 
           const int source_column=std::min(block_column*4+local_column,tw-1);
           pixels[local_row*4+local_column]=scratch.pixels[source_row*tw+source_column];
         }
-        native_astc_encode_block(pixels,4,options.quality,output);
+        native_astc_encode_block(pixels,4,options.quality,output,options.sparse_dual);
       }
     }else{
       astc_encode_tile(codec,scratch.pixels.data(),uint32_t(tw),uint32_t(th),b,
-                       scratch.encoded.data(),scratch.encoded.size());
+                       scratch.encoded.data(),scratch.encoded.size(),options.sparse_dual);
     }
     if(options.on_tile){
       options.on_tile({Format(j),level_index,mip_count,level.w,level.h,
@@ -268,6 +290,293 @@ void write_tile(const DDS& file,const Level& level,const std::array<Output*,6>& 
     }
   }
   scratch.etc_ns+=nanos(a,now());
+}
+#ifdef RETEXCON_DIAGNOSTICS
+const char* source_codec_name(SourceCodec codec){
+  switch(codec){
+    case SourceCodec::BC1:return "BC1";case SourceCodec::BC2:return "BC2";
+    case SourceCodec::BC3:return "BC3";case SourceCodec::RGB24:return "RGB24";
+    case SourceCodec::RGBA32:return "RGBA32";case SourceCodec::ASTC4:return "ASTC4";
+    case SourceCodec::ASTC6:return "ASTC6";case SourceCodec::ASTC8:return "ASTC8";
+    case SourceCodec::ASTC10:return "ASTC10";
+  }
+  return "unknown";
+}
+// Cheap source-only constant test: a block whose decoded color (and, for
+// BC2/BC3, alpha) is a single value. Used by the diagnostics counters only.
+bool source_block_constant(SourceCodec codec,const Byte* block){
+  auto selectors_uniform=[](const Byte* packed,unsigned bits)->bool{
+    const uint32_t field=u32(packed);
+    const unsigned first=field&((1u<<bits)-1);
+    for(int i=0;i<16;i++)if(((field>>(bits*i))&((1u<<bits)-1))!=first)return false;
+    return true;
+  };
+  auto color_constant=[&](const Byte* color)->bool{
+    return u16(color)==u16(color+2)||selectors_uniform(color+4,2);
+  };
+  if(codec==SourceCodec::BC1)return color_constant(block);
+  if(codec==SourceCodec::BC2){
+    if(!color_constant(block+8))return false;
+    const Byte low=Byte(block[0]&15),high=Byte(block[0]>>4);
+    for(int i=0;i<8;i++)if((block[i]&15)!=low||(block[i]>>4)!=high)return false;
+    return true;
+  }
+  if(codec==SourceCodec::BC3){
+    if(!color_constant(block+8))return false;
+    if(block[0]==block[1])return true;
+    uint64_t bits=0;for(int k=0;k<6;k++)bits|=uint64_t(block[2+k])<<(8*k);
+    const uint64_t first=bits&7u;
+    for(int i=0;i<16;i++)if(((bits>>(3*i))&7u)!=first)return false;
+    return true;
+  }
+  return false;
+}
+const char* fallback_name(int code){
+  static const char* names[]={"none","edge","three_color","alpha_binary","alpha_multilevel"};
+  return names[code];
+}
+#endif
+// Phase 2/5 (PATHWAY.md): ASTC-4x4-only compressed-source tile for BC1/BC2/BC3.
+// Fills scratch.encoded straight from the compressed blocks; accepted blocks
+// skip both the tile RGBA reconstruction and the ASTC search, rejected blocks
+// decode exactly one source block and call the unchanged encoder. BC1 three-
+// colour blocks and BC2/BC3 binary/multilevel-alpha blocks fall back. Block
+// order, callback extents and file offsets are identical to the eager path; the
+// direct bytes match the previous in-write_tile branch for BC1, while BC2/BC3
+// accepted blocks are a new output (measured in PATHWAY.md E5).
+bool direct_compressed_astc4_only(const DDS& file,const Options& options,const Level& level){
+  const SourceCodec c=file.codec;
+  const bool compressed=c==SourceCodec::BC1||c==SourceCodec::BC2||c==SourceCodec::BC3;
+  return options.mode==ReencodeMode::Soft && options.astc_backend==AstcBackend::Native &&
+         compressed && options.target_mask==1u && level.offset!=UINT64_MAX;
+}
+// Shared ASTC-4x4 tile emitter for the compressed-source paths: identical
+// callback extents and file offsets to the eager writer. Both the Soft direct
+// branch and the Transcode branch use it so their layout cannot diverge.
+void emit_astc4x4_tile(const Level& level,Output& o,int tile_x,int tile_y,int tw,int th,
+                       Scratch& scratch,const Options& options,unsigned level_index,unsigned mip_count){
+  const int nx=int(ceildiv(uint32_t(tw),4)),ny=int(ceildiv(uint32_t(th),4));
+  if(options.on_tile)options.on_tile({Format(0),level_index,mip_count,level.w,level.h,
+    uint32_t(tile_x),uint32_t(tile_y),uint32_t(tw),uint32_t(th),4,4,
+    scratch.encoded.data(),size_t(nx)*ny*16});
+  const uint64_t stride=ceildiv(level.w,4);
+  for(int block_row=0;block_row<ny;block_row++){
+    const uint64_t blk_y=uint64_t(tile_y/4+block_row),blk_x=uint64_t(tile_x/4);
+    const uint64_t off=o.payloads[level_index]+(blk_y*stride+blk_x)*16;
+    if(o.fd>=0)write_exact(o.fd,scratch.encoded.data()+block_row*nx*16,size_t(nx)*16,off,o.temp.string());
+  }
+}
+// Transcode (PATHWAY.md Phase 6): the optional lossy ultra-fast path. Native
+// ASTC 4x4 only, compressed source only. The full encoder is never called; the
+// supplied-mip branch tries the exact palette transcode first and otherwise
+// reconstructs the 16 source pixels for a fixed single-partition pack, while
+// generated mips feed their box-filtered pixels through the same fixed pack.
+bool transcode_astc4_only(const DDS& file,const Options& options){
+  const SourceCodec c=file.codec;
+  const bool compressed=c==SourceCodec::BC1||c==SourceCodec::BC2||c==SourceCodec::BC3;
+  return options.mode==ReencodeMode::Transcode && options.astc_backend==AstcBackend::Native &&
+         compressed && options.target_mask==1u;
+}
+void transcode_compressed_tile(const DDS& file,const Level& level,Output& o,int tile_x,int tile_y,
+                     int tw,int th,Scratch& scratch,const CpuDispatch& cpu,const Options& options,
+                     unsigned level_index,unsigned mip_count){
+  auto now=std::chrono::steady_clock::now;
+  auto a=now();
+  const SourceCodec codec=file.codec;
+  const uint64_t block_bytes=codec==SourceCodec::BC1?8:16;
+  const int nx=int(ceildiv(uint32_t(tw),4)),ny=int(ceildiv(uint32_t(th),4));
+  const uint64_t source_stride=ceildiv(level.w,4);
+  for(int block_row=0;block_row<ny;block_row++)for(int block_column=0;block_column<nx;block_column++){
+    const uint32_t column=uint32_t(tile_x+block_column*4),row=uint32_t(tile_y+block_row*4);
+    Byte* output=scratch.encoded.data()+(block_row*nx+block_column)*16;
+    const Byte* source=file.data.data()+level.offset+
+        (uint64_t(row/4)*source_stride+column/4)*block_bytes;
+    Byte candidate[16];
+    bool accepted=false;
+    if(codec==SourceCodec::BC1){
+      accepted=native_astc_transcode_bc1_opaque(source,candidate);
+    }else{
+      Byte constant=255;
+      const AlphaClass alpha_class=classify_bc_alpha(codec,source,&constant);
+      if(alpha_class==AlphaClass::Opaque)
+        accepted=native_astc_transcode_bc_color_alpha(source+8,true,-1,candidate);
+      else if(alpha_class==AlphaClass::Constant)
+        accepted=native_astc_transcode_bc_color_alpha(source+8,true,int(constant),candidate);
+    }
+    if(accepted){
+      std::memcpy(output,candidate,16);++scratch.direct_accept;
+    }else{
+      Pixel pixels[16];
+      decode_source_block(file,level,column/4,row/4,pixels,cpu.decode_color,nullptr,false);
+      // Multilevel alpha needs independent per-texel alpha detail that a single
+      // shared weight grid cannot carry; the full encoder (the same choice Soft
+      // makes) is the measured winner for exactly those blocks. Binary, cutout
+      // and edge blocks keep the fixed O(1) pack. This bounds the worst
+      // Transcode artifacts while only paying the full encoder on alpha ramps.
+      bool multilevel=false;
+      if(codec!=SourceCodec::BC1){
+        Byte constant=255;
+        multilevel=classify_bc_alpha(codec,source,&constant)==AlphaClass::Multilevel;
+      }
+      if(multilevel)
+        native_astc_encode_block(pixels,4,options.quality,output,options.sparse_dual);
+      else
+        native_astc_transcode_pixels(pixels,4,output);
+      ++scratch.transcode_derived;
+    }
+  }
+  emit_astc4x4_tile(level,o,tile_x,tile_y,tw,th,scratch,options,level_index,mip_count);
+  scratch.astc_ns+=nanos(a,now());
+}
+void transcode_generated_tile(const DDS& file,const Level& level,Output& o,int tile_x,int tile_y,
+                     int tw,int th,Scratch& scratch,const CpuDispatch& cpu,AstcWorker& codec,
+                     const Options& options,unsigned level_index,unsigned mip_count){
+  auto now=std::chrono::steady_clock::now;
+  auto a=now();
+  unsigned delta=level_index-unsigned(file.levels.size())+1;
+  decode_generated_tile(file,file.levels.back(),level,delta,tile_x,tile_y,tw,th,scratch,
+                        cpu.decode_color,codec,options.flip_source_block_rows);
+  const int nx=int(ceildiv(uint32_t(tw),4)),ny=int(ceildiv(uint32_t(th),4));
+  for(int block_row=0;block_row<ny;block_row++)for(int block_column=0;block_column<nx;block_column++){
+    Byte* output=scratch.encoded.data()+(block_row*nx+block_column)*16;
+    Pixel pixels[16];
+    for(int local_row=0;local_row<4;local_row++)for(int local_column=0;local_column<4;local_column++){
+      const int source_row=std::min(block_row*4+local_row,th-1);
+      const int source_column=std::min(block_column*4+local_column,tw-1);
+      pixels[local_row*4+local_column]=scratch.pixels[source_row*tw+source_column];
+    }
+    native_astc_transcode_pixels(pixels,4,output);
+    ++scratch.transcode_derived;
+  }
+  emit_astc4x4_tile(level,o,tile_x,tile_y,tw,th,scratch,options,level_index,mip_count);
+  scratch.astc_ns+=nanos(a,now());
+}
+void direct_compressed_tile(const DDS& file,const Level& level,Output& o,int tile_x,int tile_y,
+                     int tw,int th,Scratch& scratch,const CpuDispatch& cpu,const Options& options,
+                     unsigned level_index,unsigned mip_count){
+  auto now=std::chrono::steady_clock::now;
+  auto a=now();
+  const SourceCodec codec=file.codec;
+  const uint64_t block_bytes=codec==SourceCodec::BC1?8:16;
+  const int nx=int(ceildiv(uint32_t(tw),4)),ny=int(ceildiv(uint32_t(th),4));
+  const uint64_t source_stride=ceildiv(level.w,4);
+  const bool strict=options.soft_policy==SoftPolicy::Strict;
+#ifdef RETEXCON_DIAGNOSTICS
+  const bool diagnostics=!options.diagnostics_csv.empty();
+  const std::string asset=options.input.stem().string();
+#endif
+  for(int block_row=0;block_row<ny;block_row++)for(int block_column=0;block_column<nx;block_column++){
+    const uint32_t column=uint32_t(tile_x+block_column*4),row=uint32_t(tile_y+block_row*4);
+    Byte* output=scratch.encoded.data()+(block_row*nx+block_column)*16;
+    const Byte* source=file.data.data()+level.offset+
+        (uint64_t(row/4)*source_stride+column/4)*block_bytes;
+    const bool full_block=column+4<=level.w&&row+4<=level.h;
+    Byte candidate[16];
+    bool accepted=false;
+    Pixel pixels[16];
+    Byte full[16];
+#ifdef RETEXCON_DIAGNOSTICS
+    bool have_full=false,chosen_full=false;
+#endif
+#ifdef RETEXCON_DIAGNOSTICS
+    const auto block_start=std::chrono::steady_clock::now();
+    int fallback=full_block?0:1;
+    ++scratch.diag_blocks;
+    if(source_block_constant(codec,source))++scratch.diag_constant;
+#endif
+    if(full_block){
+      if(codec==SourceCodec::BC1){
+        accepted=native_astc_transcode_bc1_opaque(source,candidate);
+#ifdef RETEXCON_DIAGNOSTICS
+        if(!accepted)fallback=2;
+#endif
+      }else{
+        Byte constant=255;
+        const AlphaClass alpha_class=classify_bc_alpha(codec,source,&constant);
+        if(alpha_class==AlphaClass::Opaque){
+          accepted=native_astc_transcode_bc_color_alpha(source+8,true,-1,candidate);
+        }else if(alpha_class==AlphaClass::Constant){
+          accepted=native_astc_transcode_bc_color_alpha(source+8,true,int(constant),candidate);
+        }
+#ifdef RETEXCON_DIAGNOSTICS
+        else if(alpha_class==AlphaClass::Binary)fallback=3;
+        else fallback=4;
+#endif
+      }
+    }
+    if(!accepted){
+      decode_source_block(file,level,column/4,row/4,pixels,cpu.decode_color,nullptr,false);
+      native_astc_encode_block(pixels,4,options.quality,full,options.sparse_dual);
+#ifdef RETEXCON_DIAGNOSTICS
+      have_full=true;
+#endif
+      std::memcpy(output,full,16);
+      ++scratch.direct_fallback;
+#ifdef RETEXCON_DIAGNOSTICS
+      if(fallback==1)++scratch.fb_edge;
+      else if(fallback==2)++scratch.fb_three_color;
+      else if(fallback==3)++scratch.fb_alpha_binary;
+      else if(fallback==4)++scratch.fb_alpha_multilevel;
+#endif
+    }else if(!strict){
+      std::memcpy(output,candidate,16);++scratch.direct_accept;
+    }else{
+      // Strict (PATHWAY.md Phase 3): both candidates are packed, so score the
+      // bytes the decoder will actually see and keep the lower source-relative
+      // error. Ties keep the direct candidate; a scoring failure falls back to
+      // the full encoder, never to an unverified direct block.
+      decode_source_block(file,level,column/4,row/4,pixels,cpu.decode_color,nullptr,false);
+      native_astc_encode_block(pixels,4,options.quality,full,options.sparse_dual);
+#ifdef RETEXCON_DIAGNOSTICS
+      have_full=true;
+#endif
+      BlockError direct_error{},full_error{};
+      if(native_astc_block_error(pixels,4,candidate,&direct_error)&&
+         native_astc_block_error(pixels,4,full,&full_error)&&
+         direct_error.rgba<=full_error.rgba){
+        std::memcpy(output,candidate,16);++scratch.strict_direct;
+      }else{
+        std::memcpy(output,full,16);++scratch.strict_full;
+#ifdef RETEXCON_DIAGNOSTICS
+        chosen_full=true;
+#endif
+      }
+    }
+#ifdef RETEXCON_DIAGNOSTICS
+    if(accepted)++scratch.diag_eligible;
+    ++scratch.mode_hist[unsigned(output[0]|((output[1]&7)<<8))];
+    if(diagnostics){
+      if(!have_full){
+        decode_source_block(file,level,column/4,row/4,pixels,cpu.decode_color,nullptr,false);
+        native_astc_encode_block(pixels,4,options.quality,full,options.sparse_dual);
+      }
+      BlockError direct_error{},full_error{};
+      const bool direct_ok=accepted&&native_astc_block_error(pixels,4,candidate,&direct_error);
+      native_astc_block_error(pixels,4,full,&full_error);
+      int coverage=0;
+      if(codec==SourceCodec::BC1){
+        Pixel bc[16],dec[16];
+        decode_bc_color_scalar(source,bc,false);
+        if(native_astc_decode_block(output,4,dec))
+          for(int texel=0;texel<16;texel++)if((bc[texel].a!=0)!=(dec[texel].a!=0))++coverage;
+      }
+      const auto block_end=std::chrono::steady_clock::now();
+      const long long elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(block_end-block_start).count();
+      const char* path=!accepted?"fallback":(chosen_full?"strict-full":"direct");
+      char direct_rgb[16]="",direct_alpha[16]="";
+      if(direct_ok){std::snprintf(direct_rgb,sizeof(direct_rgb),"%u",direct_error.rgb);
+                    std::snprintf(direct_alpha,sizeof(direct_alpha),"%u",direct_error.alpha);}
+      char line[384];
+      std::snprintf(line,sizeof(line),"%s,%u,%u,%u,%s,%s,0x%03x,%s,%s,%d,%u,%u,%lld,%s",
+        asset.c_str(),level_index,column/4,row/4,source_codec_name(codec),path,
+        unsigned(output[0]|((output[1]&7)<<8)),direct_rgb,direct_alpha,coverage,
+        full_error.rgb,full_error.alpha,elapsed,fallback_name(fallback));
+      scratch.diag_rows.push_back({level_index,column/4,row/4,line});
+    }
+#endif
+  }
+  emit_astc4x4_tile(level,o,tile_x,tile_y,tw,th,scratch,options,level_index,mip_count);
+  scratch.astc_ns+=nanos(a,now());
 }
 struct TileJob {
   unsigned level_index;
@@ -312,14 +621,26 @@ void process_all_levels(const DDS& file,const std::vector<Level>& levels,
         const TileJob& t=jobs[size_t(job)];
         const Level& level=levels[t.level_index];
         auto start=std::chrono::steady_clock::now();
-        if(level.offset==UINT64_MAX){
-          unsigned delta=t.level_index-unsigned(file.levels.size())+1;
-          decode_generated_tile(file,file.levels.back(),level,delta,t.x,t.y,t.w,t.h,*scratch,
-                                cpu.decode_color,codec,options.flip_source_block_rows);
-        }else decode_tile(file,level,t.x,t.y,t.w,t.h,*scratch,cpu.decode_color,codec,options.flip_source_block_rows);
-        scratch->decode_ns+=nanos(start,std::chrono::steady_clock::now());
-        write_tile(file,level,outputs[t.level_index],t.x,t.y,t.w,t.h,*scratch,codec,options,
-                   t.level_index,mip_count);
+        if(transcode_astc4_only(file,options)){
+          if(level.offset==UINT64_MAX)
+            transcode_generated_tile(file,level,*outputs[t.level_index][0],t.x,t.y,t.w,t.h,*scratch,
+                                     cpu,codec,options,t.level_index,mip_count);
+          else
+            transcode_compressed_tile(file,level,*outputs[t.level_index][0],t.x,t.y,t.w,t.h,*scratch,
+                                      cpu,options,t.level_index,mip_count);
+        }else if(direct_compressed_astc4_only(file,options,level)){
+          direct_compressed_tile(file,level,*outputs[t.level_index][0],t.x,t.y,t.w,t.h,*scratch,
+                          cpu,options,t.level_index,mip_count);
+        }else{
+          if(level.offset==UINT64_MAX){
+            unsigned delta=t.level_index-unsigned(file.levels.size())+1;
+            decode_generated_tile(file,file.levels.back(),level,delta,t.x,t.y,t.w,t.h,*scratch,
+                                  cpu.decode_color,codec,options.flip_source_block_rows);
+          }else decode_tile(file,level,t.x,t.y,t.w,t.h,*scratch,cpu.decode_color,codec,options.flip_source_block_rows);
+          scratch->decode_ns+=nanos(start,std::chrono::steady_clock::now());
+          write_tile(file,level,outputs[t.level_index],t.x,t.y,t.w,t.h,*scratch,codec,options,
+                     t.level_index,mip_count);
+        }
       }
     }catch(const std::exception& e){failed.store(true,std::memory_order_relaxed);
       std::string where="DDS output";
@@ -336,18 +657,68 @@ void process_all_levels(const DDS& file,const std::vector<Level>& levels,
        for(auto& t:pool)t.join();}
   if(fail)std::rethrow_exception(fail);
   std::array<uint64_t,3> total{};
+  uint64_t direct_accept=0,direct_fallback=0,strict_direct=0,strict_full=0,transcode_derived=0;
+#ifdef RETEXCON_DIAGNOSTICS
+  uint64_t diag_blocks=0,diag_eligible=0,diag_constant=0;
+  uint64_t fb_edge=0,fb_three_color=0,fb_alpha_binary=0,fb_alpha_multilevel=0;
+  std::array<uint64_t,2048> mode_hist{};
+  std::vector<DiagRow> diag_rows;
+#endif
   for(unsigned i=0;i<n;i++){
     const auto& s=workers[i]->scratch;
     total[0]+=s.decode_ns;total[1]+=s.astc_ns;total[2]+=s.etc_ns;
+    direct_accept+=s.direct_accept;direct_fallback+=s.direct_fallback;
+    strict_direct+=s.strict_direct;strict_full+=s.strict_full;
+    transcode_derived+=s.transcode_derived;
+#ifdef RETEXCON_DIAGNOSTICS
+    diag_blocks+=s.diag_blocks;diag_eligible+=s.diag_eligible;diag_constant+=s.diag_constant;
+    fb_edge+=s.fb_edge;fb_three_color+=s.fb_three_color;
+    fb_alpha_binary+=s.fb_alpha_binary;fb_alpha_multilevel+=s.fb_alpha_multilevel;
+    for(size_t mode=0;mode<mode_hist.size();mode++)mode_hist[mode]+=s.mode_hist[mode];
+    diag_rows.insert(diag_rows.end(),s.diag_rows.begin(),s.diag_rows.end());
+#endif
   }
   auto sec=[](uint64_t v){return double(v)/1.e9;};
   std::cerr<<"  tiles="<<numJobs<<" workers="<<n<<" wall="<<sec(nanos(begin,std::chrono::steady_clock::now()))
            <<"s CPU-stage totals: decode="<<sec(total[0])<<"s astc="<<sec(total[1])<<"s etc="<<sec(total[2])<<"s\n";
+  const uint64_t direct_total=direct_accept+direct_fallback+strict_direct+strict_full+transcode_derived;
+  if(direct_total)
+    std::cerr<<"  direct compressed: accepted="<<direct_accept<<" fallback="<<direct_fallback
+             <<" ("<<(100.0*double(direct_accept)/double(direct_total))<<"%)"
+             <<" strict direct="<<strict_direct<<" full="<<strict_full<<" policy="
+             <<(strict_direct||strict_full?"strict":"direct")<<"\n";
+  if(transcode_derived)
+    std::cerr<<"  transcode lossy: derived="<<transcode_derived
+             <<" (exact direct="<<direct_accept<<") blocks="<<direct_total<<"\n";
+#ifdef RETEXCON_DIAGNOSTICS
+  if(diag_blocks)
+    std::cerr<<"  direct diagnostics: blocks="<<diag_blocks<<" eligible="<<diag_eligible
+             <<" constant="<<diag_constant<<" fallback edge="<<fb_edge
+             <<" three_color="<<fb_three_color<<" alpha_binary="<<fb_alpha_binary
+             <<" alpha_multilevel="<<fb_alpha_multilevel<<"\n";
+  if(!options.diagnostics_csv.empty()){
+    std::sort(diag_rows.begin(),diag_rows.end(),[](const DiagRow& a,const DiagRow& b){
+      if(a.mip!=b.mip)return a.mip<b.mip;
+      if(a.by!=b.by)return a.by<b.by;
+      return a.bx<b.bx;
+    });
+    std::ofstream out(options.diagnostics_csv,std::ios::binary);
+    if(!out)throw Error("cannot open diagnostics csv: "+options.diagnostics_csv.string());
+    out<<"asset,mip,bx,by,source_codec,path,astc_mode,rgb_sse,alpha_sse,coverage_mismatch,"
+         "full_rgb_sse,full_alpha_sse,elapsed_ns,fallback_reason\n";
+    for(const auto& row:diag_rows)out<<row.line<<"\n";
+    std::cerr<<"  diagnostics csv: "<<diag_rows.size()<<" rows -> "<<options.diagnostics_csv.string()<<"\n";
+  }
+#endif
 }
 } // anonymous namespace
 int convert(const Options& opt){
   if(!opt.target_mask || (opt.target_mask&~0x3fu))throw Error("target_mask must select one or more of six formats");
   if(!opt.write_files&&!opt.on_tile)throw Error("streaming requires on_tile callback");
+#ifndef RETEXCON_DIAGNOSTICS
+  if(!opt.diagnostics_csv.empty())
+    throw Error("diagnostics_csv requires a build configured with RETEXCON_DIAGNOSTICS=ON");
+#endif
   auto file=DDS(opt.input,opt.source_astc);
   if(opt.flip_source_block_rows && !opt.source_astc)throw Error("--flip-source-block-rows requires an explicit ASTC source override");
 #ifdef RETEXCON_ASTC_REQUIRES_NEON
@@ -469,6 +840,8 @@ int convert(const Options& opt){
   }
   struct rusage usage{};
   if(getrusage(RUSAGE_SELF,&usage)==0)std::cerr<<"Peak process RSS (platform units): "<<usage.ru_maxrss<<"\n";
+  uint64_t output_bytes=0;for(const auto& o:all)output_bytes+=o.size;
+  std::cerr<<"Output bytes="<<output_bytes<<"\n";
   if(opt.write_files)std::cerr<<"Published "<<published.size()<<" files.\n";
   return 0;
 }

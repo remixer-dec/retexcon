@@ -32,6 +32,7 @@ class RgbaDdsSmokeReencoder : TextureReencoder {
         ddsBytes: ByteArray,
         selection: TextureSelection,
         target: ReencodeTarget,
+        options: ReencodeOptions,
     ): ReencodedTexture {
         require(target.id == TARGET_RGBA8) { "unsupported smoke-test target" }
         val image = decodeReference(ddsBytes, selection, target)

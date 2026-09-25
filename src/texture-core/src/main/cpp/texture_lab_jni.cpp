@@ -27,6 +27,7 @@ extern "C" void texture_lab_reencoder_free(void*) __attribute__((weak));
 namespace {
 
 using PluginName = const char* (*)();
+using PluginAbi = uint32_t (*)();
 using PluginConvert = int (*)(const char*, uint32_t, uint32_t, uint8_t**, size_t*);
 using PluginFree = void (*)(void*);
 
@@ -90,9 +91,9 @@ void throw_java(JNIEnv* env, const std::exception& error) {
 }
 
 std::vector<uint8_t> convert(const std::filesystem::path& path, int target, int quality) {
-    if (target < 0 || target >= int(rtc::kReencodeTargetCount)) throw std::runtime_error("native target is out of range");
-    const rtc::ReencodeTargetSpec spec = rtc::reencode_target_spec(unsigned(target));
-    if (!spec.valid) throw std::runtime_error("native target is out of range");
+    if (target < 0) throw std::runtime_error("native reencode request is out of range");
+    const rtc::ReencodeTargetSpec spec = rtc::reencode_spec_from_request(uint32_t(target));
+    if (!spec.valid) throw std::runtime_error("native reencode request is invalid");
     if (quality < 0 || quality > 2) throw std::runtime_error("native quality is out of range");
     std::unique_lock<std::mutex> plugin_lock(plugin_mutex);
     PluginConvert plugin_convert = dynamic_plugin.convert ? dynamic_plugin.convert : texture_lab_reencoder_convert;
@@ -143,6 +144,8 @@ std::vector<uint8_t> convert(const std::filesystem::path& path, int target, int 
     options.all_mips = true;
     options.target_mask = rtc::format_bit(spec.format);
     options.astc_backend = spec.backend;
+    options.mode = spec.mode;
+    options.sparse_dual = spec.sparse_dual;
     options.quality = rtc::Quality(quality);
     options.on_tile = [&](const rtc::EncodedTile& tile) {
         if (tile.format != rtc::Format(format_target)) throw rtc::Error("encoder returned an unexpected format");
@@ -206,6 +209,14 @@ std::string load_plugin(const std::filesystem::path& path) {
         std::string message = symbol_error ? symbol_error : "required plugin symbols are missing";
         dlclose(handle);
         throw std::runtime_error("invalid reencoder plugin: " + message);
+    }
+    auto abi = reinterpret_cast<PluginAbi>(dlsym(handle, "texture_lab_reencoder_abi"));
+    const uint32_t plugin_abi = abi ? abi() : 1u;
+    if (plugin_abi < TEXTURE_LAB_REENCODER_ABI) {
+        dlclose(handle);
+        throw std::runtime_error(
+            "reencoder plugin ABI " + std::to_string(plugin_abi) + " is too old; rebuild it for ABI " +
+            std::to_string(TEXTURE_LAB_REENCODER_ABI));
     }
     const char* reported_name = name();
     if (!reported_name || !*reported_name || std::strlen(reported_name) > 160) {

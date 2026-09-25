@@ -80,7 +80,7 @@ int main(){
       }
       Byte out[16]{};native_astc_encode_block(input,footprint,quality,out);
       const unsigned mode=out[0]|((out[1]&7)<<8);
-      CHECK(mode==0x042||mode==0x053||mode==0x052||mode==0x441);
+      CHECK(mode==0x042||mode==0x053||mode==0x052||mode==0x441||mode==0x79d||mode==0x72d);
       CHECK(native_astc_decode_block(out,footprint,decoded));
       CHECK(decoded[0].r!=decoded[footprint-1].r || decoded[0].g!=decoded[(footprint-1)*footprint].g);
       CHECK(decoded[0].a!=decoded[(footprint-1)*footprint].a);
@@ -109,6 +109,19 @@ int main(){
       decode_bc_color_scalar(bc,expected,false);
       CHECK(native_astc_transcode_bc1_opaque(bc,out));
       CHECK(native_astc_decode_block(out,4,decoded));
+      BlockError scored{};
+      CHECK(native_astc_block_error(expected,4,out,&scored));
+      CHECK(scored.rgb+scored.alpha==scored.rgba);
+      CHECK(scored.alpha==0); // opaque transcode keeps 255 alpha
+      CHECK(scored.rgb<=144); // 16 texels x 3 channels x max 3 counts squared
+      // The CEM12 form of the same block must decode to identical RGB and 255
+      // alpha: RGB4/CEM8 is a representation change, not a quality change.
+      Byte out12[16]{};Pixel decoded12[16]{};
+      CHECK(native_astc_transcode_bc_color_alpha(bc,false,-1,out12));
+      CHECK(native_astc_decode_block(out12,4,decoded12));
+      for(int px=0;px<16;px++)
+        CHECK(decoded[px].r==decoded12[px].r&&decoded[px].g==decoded12[px].g&&
+              decoded[px].b==decoded12[px].b&&decoded[px].a==255);
       for(int px=0;px<16;px++){
         CHECK(abs(int(expected[px].r)-int(decoded[px].r))<=3);
         CHECK(abs(int(expected[px].g)-int(decoded[px].g))<=3);
@@ -118,6 +131,51 @@ int main(){
     }
     Byte transparent[8]={0,0,0xff,0xff,0,0,0,0};Byte out[16]{};
     CHECK(!native_astc_transcode_bc1_opaque(transparent,out));
+  }
+  {
+    // Transcode-mode search-free pack: constant blocks stay exact, every other
+    // block decodes with bounded error, opaque stays opaque and a cut-out block
+    // keeps more than one alpha level (it is never flattened to an average).
+    Pixel constant[16];for(auto& p:constant)p={12,200,64,255};
+    Byte out[16]{};Pixel decoded[16]{};
+    native_astc_transcode_pixels(constant,4,out);
+    CHECK(native_astc_decode_block(out,4,decoded));
+    for(const auto& p:decoded)CHECK(p.r==12&&p.g==200&&p.b==64&&p.a==255);
+
+    Pixel alpha_constant[16];for(auto& p:alpha_constant)p={30,40,50,128};
+    native_astc_transcode_pixels(alpha_constant,4,out);
+    CHECK(native_astc_decode_block(out,4,decoded));
+    for(const auto& p:decoded)CHECK(p.r==30&&p.g==40&&p.b==50&&p.a==128);
+
+    for(int iter=0;iter<200;iter++){
+      Pixel input[16];
+      for(int i=0;i<16;i++)input[i]={Byte(rng()%256),Byte(rng()%256),Byte(rng()%256),Byte(rng()%256)};
+      native_astc_transcode_pixels(input,4,out);
+      CHECK(native_astc_decode_block(out,4,decoded));
+      double squared=0;
+      for(int texel=0;texel<16;texel++){
+        const Byte* source=reinterpret_cast<const Byte*>(input+texel);
+        const Byte* result=reinterpret_cast<const Byte*>(decoded+texel);
+        for(int channel=0;channel<4;channel++){
+          const int difference=int(source[channel])-result[channel];
+          squared+=double(difference*difference);
+        }
+      }
+      CHECK(squared/64.0<20000.0);
+    }
+
+    Pixel opaque[16];
+    for(int i=0;i<16;i++)opaque[i]={Byte(i*17),Byte(255-i*11),Byte(i*7),255};
+    native_astc_transcode_pixels(opaque,4,out);
+    CHECK(native_astc_decode_block(out,4,decoded));
+    for(const auto& p:decoded)CHECK(p.a==255);
+
+    Pixel cutout[16];
+    for(int i=0;i<16;i++)cutout[i]={Byte(30+i*10),200,60,Byte((i%2)?255:0)};
+    native_astc_transcode_pixels(cutout,4,out);
+    CHECK(native_astc_decode_block(out,4,decoded));
+    Byte amin=255,amax=0;for(const auto& p:decoded){amin=std::min(amin,p.a);amax=std::max(amax,p.a);}
+    CHECK(amax-amin>64);
   }
   std::cout<<"unit tests passed\n";
 }

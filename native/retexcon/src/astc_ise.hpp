@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 namespace rtc {
 /*
@@ -33,6 +34,33 @@ inline void write_stream(uint8_t* block,int position,int count,unsigned value,bo
     const int spot=reversed?127-(position+bit):position+bit;
     block[spot/8]|=uint8_t(1u<<(spot%8));
   }
+}
+constexpr std::array<uint8_t,256> make_reverse8(){
+  std::array<uint8_t,256> table{};
+  for(int value=0;value<256;value++){
+    unsigned reversed=0;
+    for(int bit=0;bit<8;bit++)reversed=(reversed<<1)|unsigned((value>>bit)&1);
+    table[value]=uint8_t(reversed);
+  }
+  return table;
+}
+inline constexpr auto reverse8=make_reverse8();
+/*
+  O(1) counterpart of write_stream for direct (no trit/quint) fields of up to
+  eight bits, which is every direct weight and QUANT_256 endpoint stream. The
+  whole value is placed with a shift and at most two byte stores instead of one
+  branch and store per bit. Reversed placement reverses the low `count` bits
+  through a table so the descending block targets can be written ascending.
+*/
+inline void write_bits(uint8_t* block,int position,int count,unsigned value,bool reversed){
+  if(reversed){
+    value=unsigned(reverse8[value&0xFFu])>>(8-count);
+    position=127-(position+count-1);
+  }
+  const int byte=position>>3,shift=position&7;
+  const unsigned placed=value<<shift;
+  block[byte]|=uint8_t(placed);
+  if(shift+count>8)block[byte+1]|=uint8_t(placed>>8);
 }
 inline unsigned read_stream(const uint8_t* block,int position,int count,bool reversed){
   unsigned value=0;
@@ -253,7 +281,7 @@ inline void pack(const Format& f,int count,const uint8_t* values,uint8_t* block,
     }
   }else{
     for(int index=0;index<count;index++)
-      detail::write_stream(block,position+index*bits,bits,values[index],reversed);
+      detail::write_bits(block,position+index*bits,bits,values[index],reversed);
   }
 }
 

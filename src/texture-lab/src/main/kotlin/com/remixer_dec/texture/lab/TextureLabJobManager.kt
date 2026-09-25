@@ -1,5 +1,6 @@
 package com.remixer_dec.texture.lab
 
+import com.remixer_dec.texture.core.ReencodeOptions
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -13,6 +14,7 @@ class TextureLabJobManager(private val engine: TextureLabEngine) : AutoCloseable
         val instances: Int,
         val zoom: Float,
         val accuracy: AccuracyMode,
+        val options: ReencodeOptions = ReencodeOptions(),
     )
 
     data class Snapshot(
@@ -77,6 +79,7 @@ class TextureLabJobManager(private val engine: TextureLabEngine) : AutoCloseable
                 job.request.instances,
                 job.request.zoom,
                 job.request.accuracy,
+                job.request.options,
             )
             val result = future.get(RENDER_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             synchronized(jobs) {

@@ -12,6 +12,20 @@ data class TextureSelection(
 data class ReencodeTarget(
     val id: String,
     val label: String,
+    // ASTC-specific encoder settings. `modes` is the set of ReencodeMode wire
+    // names this format accepts (raw/guided/transcode) and `threads` the
+    // allowed worker counts with 0 meaning auto. Non-ASTC formats just expose
+    // raw + a single auto entry, so the UI can drive one pair of spinners
+    // regardless of the selected format.
+    val modes: List<String> = listOf("raw"),
+    val threads: List<Int> = listOf(0),
+)
+
+// Settings chosen alongside the output format. Values are the wire spellings
+// accepted by the API (`mode=raw|guided|transcode`, `threads=auto|1|2|4|8`).
+data class ReencodeOptions(
+    val mode: String = "raw",
+    val threads: Int = 0,
 )
 
 data class RgbaImage(
@@ -102,6 +116,7 @@ interface TextureReencoder {
         ddsBytes: ByteArray,
         selection: TextureSelection,
         target: ReencodeTarget,
+        options: ReencodeOptions = ReencodeOptions(),
     ): ReencodedTexture
 }
 
@@ -119,6 +134,8 @@ data class TextureProcessingResult(
     val target: ReencodeTarget,
     val reference: RgbaImage,
     val reencoded: ReencodedTexture,
+    val decodeMs: Long = 0,
+    val encodeMs: Long = 0,
 )
 
 object Similarity {
@@ -179,17 +196,22 @@ class TextureProcessor(private val reencoder: TextureReencoder) {
         ddsBytes: ByteArray,
         selectionIndex: Int,
         targetId: String,
+        options: ReencodeOptions = ReencodeOptions(),
     ): TextureProcessingResult {
         val selections = inspect(ddsBytes)
         val selection = selections.getOrNull(selectionIndex)
             ?: throw IllegalArgumentException("texture selection is out of range")
         val target = targets(ddsBytes, selection).firstOrNull { it.id == targetId }
             ?: throw IllegalArgumentException("reencode target is unavailable")
+        val decodeStarted = System.nanoTime()
         val reference = reencoder.decodeReference(ddsBytes, selection, target)
-        val output = reencoder.reencode(ddsBytes, selection, target)
+        val decodeMs = (System.nanoTime() - decodeStarted) / 1_000_000L
+        val encodeStarted = System.nanoTime()
+        val output = reencoder.reencode(ddsBytes, selection, target, options)
+        val encodeMs = (System.nanoTime() - encodeStarted) / 1_000_000L
         require(reference.width == output.texture.width && reference.height == output.texture.height) {
             "reencoded base level dimensions differ from the source"
         }
-        return TextureProcessingResult(selection, target, reference, output)
+        return TextureProcessingResult(selection, target, reference, output, decodeMs, encodeMs)
     }
 }

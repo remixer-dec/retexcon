@@ -136,35 +136,49 @@ class TexturePreviewView(context: Context) : GLSurfaceView(context), TextureOutp
                         GLES30.glDeleteTextures(1, intArrayOf(gpuTexture), 0)
                         gpuTexture = 0
                     }
+                    var memoryNs = 0L
+                    fun sampledMemory(): MemorySnapshot {
+                        val started = System.nanoTime()
+                        val snapshot = memorySnapshot()
+                        memoryNs += System.nanoTime() - started
+                        return snapshot
+                    }
                     GLES30.glFinish()
-                    val beforeUpload = memorySnapshot()
+                    val beforeUpload = sampledMemory()
                     val uploadStarted = System.nanoTime()
                     upload(request.texture)
                     GLES30.glFinish()
                     val uploadMs = (System.nanoTime() - uploadStarted) / 1_000_000L
-                    val afterUpload = memorySnapshot()
+                    val afterUpload = sampledMemory()
                     activeInstances = request.instances
                     activeZoom = request.zoom
+                    val sceneStarted = System.nanoTime()
                     val sceneCapture = renderOffscreen(SCENE_WIDTH, SCENE_HEIGHT, request.zoom, composite = true)
+                    val sceneMs = (System.nanoTime() - sceneStarted) / 1_000_000L
+                    val comparisonStarted = System.nanoTime()
                     val comparisonCapture = renderOffscreen(
                         request.texture.width,
                         request.texture.height,
                         if (request.accuracy == AccuracyMode.ZOOMED) request.zoom else 1f,
                         composite = false,
                     )
-                    val beforeSceneDraw = memorySnapshot()
+                    val comparisonMs = (System.nanoTime() - comparisonStarted) / 1_000_000L
+                    val beforeSceneDraw = sampledMemory()
                     val drawStarted = System.nanoTime()
                     drawPreview()
                     GLES30.glFinish()
                     val drawMs = (System.nanoTime() - drawStarted) / 1_000_000L
-                    val afterDraw = memorySnapshot()
+                    val afterDraw = sampledMemory()
                     val payloadBytes = request.texture.levels.sumOf { it.bytes.size.toLong() }
+                    val pngStarted = System.nanoTime()
+                    val scenePng = encodePng(sceneCapture.width, sceneCapture.height, sceneCapture.rgba)
+                    val pngMs = (System.nanoTime() - pngStarted) / 1_000_000L
                     request.result.set(
                         RenderedFrame(
                             sceneCapture.width,
                             sceneCapture.height,
                             sceneCapture.rgba,
-                            encodePng(sceneCapture.width, sceneCapture.height, sceneCapture.rgba),
+                            scenePng,
                             comparisonCapture.width,
                             comparisonCapture.height,
                             comparisonCapture.rgba,
@@ -192,6 +206,10 @@ class TexturePreviewView(context: Context) : GLSurfaceView(context), TextureOutp
                                 comparisonFramebufferBytes = request.texture.width.toLong() * request.texture.height * 4L,
                                 uploadMs = uploadMs,
                                 drawMs = drawMs,
+                                sceneMs = sceneMs,
+                                comparisonMs = comparisonMs,
+                                memoryMs = memoryNs / 1_000_000L,
+                                pngMs = pngMs,
                             ),
                         ),
                     )

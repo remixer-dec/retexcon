@@ -26,7 +26,7 @@ fun main() {
         0xff.toByte(), 0xff.toByte(), 0xff.toByte(), 0x80.toByte(),
     )))
 
-    val output = adapter.reencode(dds, selection, target)
+    val output = adapter.reencode(dds, selection, target, ReencodeOptions())
     check(output.texture.format.name == "RGBA8")
     check(output.texture.levels.single().bytes.contentEquals(reference.pixels))
     check(Similarity.compare(reference, reference).ratio == 1.0)

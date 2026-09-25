@@ -68,18 +68,28 @@ struct WeightEncoding {
   int cem; // endpoint color endpoint mode (8: RGB, 12: RGBA)
 };
 constexpr WeightEncoding RGBA_WEIGHTS{BLOCK_MODE,2,4,WEIGHTS4,nullptr,nullptr,WeightPacking::Direct,12};
+// CEM 8 form of the same 0x042 block: 4x4 grid, 2-bit direct weights (QUANT_4),
+// but only the six RGB endpoints. For opaque blocks it decodes to identical RGB
+// with alpha 255, and it is the semantically correct direct mode there; it is
+// the registered counterpart the BC1 direct constructor may emit.
+constexpr WeightEncoding RGB4_WEIGHTS{BLOCK_MODE,2,4,WEIGHTS4,nullptr,nullptr,WeightPacking::Direct,8};
 constexpr WeightEncoding RGB5_WEIGHTS{RGB5_BLOCK_MODE,0,5,WEIGHTS5,nullptr,nullptr,WeightPacking::Quint,12};
 constexpr WeightEncoding RGB_WEIGHTS{RGB_BLOCK_MODE,3,8,WEIGHTS8,nullptr,nullptr,WeightPacking::Direct,8};
+// Same mode 0x053 and 8-level weight set as RGB_WEIGHTS, but carrying RGBA
+// endpoints: the single-partition CEM12 form of 0x053. decode_block_mode_2d
+// gives QUANT_8 weights (48 bits) and leaves color_bits = 111 - 48 = 63, so the
+// endpoint quant is QUANT_192 (see single_partition_endpoints).
+constexpr WeightEncoding RGBA8_WEIGHTS{RGB_BLOCK_MODE,3,8,WEIGHTS8,nullptr,nullptr,WeightPacking::Direct,12};
 constexpr uint8_t SCRAMBLE10[10]={0,2,4,6,8,9,7,5,3,1};
 constexpr uint8_t UNSCRAMBLE10[10]={0,9,1,8,2,7,3,6,4,5};
 constexpr uint8_t SCRAMBLE12[12]={0,4,8,2,6,10,11,7,3,9,5,1};
 constexpr uint8_t UNSCRAMBLE12[12]={0,11,3,8,1,10,4,7,2,9,5,6};
 constexpr WeightEncoding RGBA_ISE_WEIGHTS{RGBA_ISE_BLOCK_MODE,1,10,WEIGHTS10,SCRAMBLE10,UNSCRAMBLE10,WeightPacking::Quint,12};
 constexpr WeightEncoding RGB_ISE_WEIGHTS{RGB_ISE_BLOCK_MODE,2,12,WEIGHTS12,SCRAMBLE12,UNSCRAMBLE12,WeightPacking::Trit,8};
-const WeightEncoding* encoding_from_mode(uint16_t mode){
+const WeightEncoding* encoding_from_mode(uint16_t mode,unsigned cem){
   switch(mode){
-    case BLOCK_MODE:return &RGBA_WEIGHTS;
-    case RGB_BLOCK_MODE:return &RGB_WEIGHTS;
+    case BLOCK_MODE:return cem==8?&RGB4_WEIGHTS:&RGBA_WEIGHTS;
+    case RGB_BLOCK_MODE:return cem==12?&RGBA8_WEIGHTS:&RGB_WEIGHTS;
     case RGB5_BLOCK_MODE:return &RGB5_WEIGHTS;
     case RGBA_ISE_BLOCK_MODE:return &RGBA_ISE_WEIGHTS;
     case RGB_ISE_BLOCK_MODE:return &RGB_ISE_WEIGHTS;
@@ -328,18 +338,204 @@ void order_endpoints(Pixel& low,Pixel& high,Byte* grid,const WeightEncoding& enc
     for(int node=0;node<16;node++)grid[node]=Byte(encoding.count-1-grid[node]);
   }
 }
+/*
+  Endpoint quantization. `unquant` maps an ISE value (a scrambled pquant) to its
+  stored byte value; `pack` maps a byte to the nearest ISE value. Modular: add a
+  table + descriptor here and reference it from an encoding or a TWO_PART_MODES
+  entry to offer another endpoint precision. Quantized endpoints are always exact
+  `unquant` values, so error evaluation and packing cannot disagree. A null
+  `unquant` means the identity table (used by QUANT_256).
+*/
+constexpr uint8_t ENDPOINT_UNQUANT8[8]={0,36,73,109,146,182,219,255};
+constexpr uint8_t ENDPOINT_UNQUANT12[12]={0,255,69,186,23,232,92,163,46,209,116,139};
+constexpr uint8_t ENDPOINT_UNQUANT16[16]={0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255};
+// astcenc color_scrambled_pquant_to_uquant_q192; kept verbatim so quantization
+// ties break exactly like the reference encoder.
+constexpr uint8_t ENDPOINT_UNQUANT192[]={
+    0,255,4,251,8,247,12,243,16,239,20,235,24,231,28,227,
+    32,223,36,219,40,215,44,211,48,207,52,203,56,199,60,195,
+    64,191,68,187,72,183,76,179,80,175,84,171,88,167,92,163,
+    96,159,100,155,104,151,108,147,112,143,116,139,120,135,124,131,
+    1,254,5,250,9,246,13,242,17,238,21,234,25,230,29,226,
+    33,222,37,218,41,214,45,210,49,206,53,202,57,198,61,194,
+    65,190,69,186,73,182,77,178,81,174,85,170,89,166,93,162,
+    97,158,101,154,105,150,109,146,113,142,117,138,121,134,125,130,
+    2,253,6,249,10,245,14,241,18,237,22,233,26,229,30,225,
+    34,221,38,217,42,213,46,209,50,205,54,201,58,197,62,193,
+    66,189,70,185,74,181,78,177,82,173,86,169,90,165,94,161,
+    98,157,102,153,106,149,110,145,114,141,118,137,122,133,126,129,
+};
+// astcenc color_uquant_to_scrambled_pquant_tables[QUANT_12] / [QUANT_192];
+// kept verbatim so quantization ties break exactly like the reference encoder.
+constexpr uint8_t PACK_ENDPOINT_Q12[]={
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  4,  4,  4,  4,
+    4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+    4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,
+    8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  2,  2,  2,  2,  2,  2,
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+    2,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,
+    6,  6,  6,  6,  6,  6,  6,  6, 10, 10, 10, 10, 10, 10, 10, 10,
+   10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+   11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+   11, 11, 11, 11, 11, 11, 11, 11,  7,  7,  7,  7,  7,  7,  7,  7,
+    7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  3,
+    3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,
+    3,  3,  3,  3,  3,  3,  9,  9,  9,  9,  9,  9,  9,  9,  9,  9,
+    9,  9,  9,  9,  9,  9,  9,  9,  9,  9,  9,  9,  9,  5,  5,  5,
+    5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,
+    5,  5,  5,  5,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+};
+constexpr uint8_t PACK_ENDPOINT_Q192[]={
+    0, 64,128,128,  2, 66,130,130,  4, 68,132,132,  6, 70,134,134,
+    8, 72,136,136, 10, 74,138,138, 12, 76,140,140, 14, 78,142,142,
+   16, 80,144,144, 18, 82,146,146, 20, 84,148,148, 22, 86,150,150,
+   24, 88,152,152, 26, 90,154,154, 28, 92,156,156, 30, 94,158,158,
+   32, 96,160,160, 34, 98,162,162, 36,100,164,164, 38,102,166,166,
+   40,104,168,168, 42,106,170,170, 44,108,172,172, 46,110,174,174,
+   48,112,176,176, 50,114,178,178, 52,116,180,180, 54,118,182,182,
+   56,120,184,184, 58,122,186,186, 60,124,188,188, 62,126,190,190,
+  191,191,127, 63,189,189,125, 61,187,187,123, 59,185,185,121, 57,
+  183,183,119, 55,181,181,117, 53,179,179,115, 51,177,177,113, 49,
+  175,175,111, 47,173,173,109, 45,171,171,107, 43,169,169,105, 41,
+  167,167,103, 39,165,165,101, 37,163,163, 99, 35,161,161, 97, 33,
+  159,159, 95, 31,157,157, 93, 29,155,155, 91, 27,153,153, 89, 25,
+  151,151, 87, 23,149,149, 85, 21,147,147, 83, 19,145,145, 81, 17,
+  143,143, 79, 15,141,141, 77, 13,139,139, 75, 11,137,137, 73,  9,
+  135,135, 71,  7,133,133, 69,  5,131,131, 67,  3,129,129, 65,  1,
+};
+// Every entry is load-bearing: an accidental dropped initializer is zero-filled
+// at the tail and silently shifts the whole byte->ISE mapping.
+static_assert(sizeof(ENDPOINT_UNQUANT192)==192,"ENDPOINT_UNQUANT192 needs 192 entries");
+static_assert(sizeof(PACK_ENDPOINT_Q12)==256,"PACK_ENDPOINT_Q12 needs 256 entries");
+static_assert(sizeof(PACK_ENDPOINT_Q192)==256,"PACK_ENDPOINT_Q192 needs 256 entries");
+struct EndpointQuant {
+  int levels;
+  const uint8_t* unquant; // ISE value -> byte value; null = identity
+  const uint8_t* pack;    // byte -> ISE value; null = linear round
+  ise::Format ise;
+  int ise_of(int value)const{return pack?pack[value]:(value*(levels-1)+127)/255;}
+  Byte snap(int value)const{return unquant?unquant[ise_of(value)]:Byte(ise_of(value));}
+};
+constexpr EndpointQuant ENDPOINTS_Q256{256,nullptr,nullptr,{8,0,0}};
+constexpr EndpointQuant ENDPOINTS_Q16{16,ENDPOINT_UNQUANT16,nullptr,{4,0,0}};
+constexpr EndpointQuant ENDPOINTS_Q8{8,ENDPOINT_UNQUANT8,nullptr,{3,0,0}};
+constexpr EndpointQuant ENDPOINTS_Q12{12,ENDPOINT_UNQUANT12,PACK_ENDPOINT_Q12,{2,1,0}};
+constexpr EndpointQuant ENDPOINTS_Q192{192,ENDPOINT_UNQUANT192,PACK_ENDPOINT_Q192,{6,1,0}};
+// Single-partition endpoint precision is a function of block mode and CEM:
+// 0x053 + CEM12 leaves 63 color bits -> QUANT_192; every other single-partition
+// form this encoder emits leaves QUANT_256.
+const EndpointQuant* single_partition_endpoints(uint16_t mode,unsigned cem){
+  return (mode==RGB_BLOCK_MODE&&cem==12)?&ENDPOINTS_Q192:&ENDPOINTS_Q256;
+}
+// One-partition mode search. Non-opaque blocks try all three CEM12 forms;
+// opaque blocks only need 0x053 CEM8, whose 8 weight levels already leave
+// QUANT_256 endpoints.
+struct SinglePartMode {
+  const WeightEncoding* weights;
+  const EndpointQuant* endpoints;
+};
+constexpr SinglePartMode SINGLE_PART_MODES[]={
+  {&RGBA_WEIGHTS,&ENDPOINTS_Q256},
+  {&RGB5_WEIGHTS,&ENDPOINTS_Q256},
+  {&RGBA8_WEIGHTS,&ENDPOINTS_Q192},
+  {&RGB_WEIGHTS,&ENDPOINTS_Q256},
+};
 void pack_block(const Pixel& low,const Pixel& high,bool opaque,const Byte* grid,
-                const WeightEncoding& encoding,Byte* output){
+                const WeightEncoding& encoding,const EndpointQuant& endpoints,Byte* output){
   std::memset(output,0,16);
   bits(output,0,11,encoding.mode);
   bits(output,13,4,unsigned(encoding.cem));
   const Byte* first=reinterpret_cast<const Byte*>(&low);
   const Byte* last=reinterpret_cast<const Byte*>(&high);
-  for(int channel=0;channel<(encoding.cem==8?3:4);channel++){
-    bits(output,17+channel*16,8,first[channel]);
-    bits(output,25+channel*16,8,last[channel]);
+  const int channels=encoding.cem==8?3:4;
+  uint8_t values[16];
+  int count=0;
+  for(int channel=0;channel<channels;channel++){
+    values[count++]=Byte(endpoints.ise_of(first[channel]));
+    values[count++]=Byte(endpoints.ise_of(last[channel]));
   }
+  ise::pack(endpoints.ise,count,values,output,17,false);
   pack_weights_ise(grid,encoding,output);
+}
+/*
+  Single-partition sparse dual-plane modes. astcenc spends much of its 1P
+  budget here: a 3x2 or 2x3 weight grid with 10-12 weight levels and 8-bit
+  (QUANT_256) endpoints. The endpoint precision is what closes the smooth
+  gradient colour gap; the sparse grid keeps the weight bit cost low.
+  Layout matches astcenc_symbolic_physical.cpp: mode header, CEM12 at bit 13,
+  QUANT_256 endpoints forward at bit 17, the 2-bit second-plane component just
+  below the weight stream, and the node-interleaved (plane0,plane1,...) weight
+  ISE bit-reversed at the top.
+*/
+constexpr uint16_t SPARSE_DUAL_MODE_12=0x79d; // 3x2 grid, QUANT_12 weights, 44 bits
+constexpr uint16_t SPARSE_DUAL_MODE_10=0x72d; // 2x3 grid, QUANT_10 weights, 40 bits
+/*
+  Bilinear infill for a non-square weight grid, same ASTC scaling as astcenc's
+  init_decimation_info_2d. Each texel reads up to four grid nodes whose
+  coefficients sum to 16; `node`/`coef` are in corner order, `affected` inverts
+  that so a coordinate-descent node update only rescans its own texels.
+*/
+struct SparseGrid {
+  int nnodes;
+  int count[16];
+  int node[16][4];
+  int coef[16][4];
+  int affected[8][16];
+  int affected_count[8];
+  constexpr SparseGrid(int wx,int wy):nnodes(wx*wy),count{},node{},coef{},affected{},affected_count{}{
+    const int scale=(1024+2)/3;
+    for(int y=0;y<4;y++)for(int x=0;x<4;x++){
+      const int xw=std::min((scale*x*(wx-1)+32)>>6,(wx-1)*16);
+      const int yw=std::min((scale*y*(wy-1)+32)>>6,(wy-1)*16);
+      const int xf=xw&15,yf=yw&15,xi=xw>>4,yi=yw>>4;
+      const int q0=xi+yi*wx,q1=q0+1,q2=q0+wx,q3=q2+1;
+      const int diagonal=(xf*yf+8)>>4;
+      const int coefficients[4]={16-xf-yf+diagonal,xf-diagonal,yf-diagonal,diagonal};
+      const int nodes[4]={q0,q1,q2,q3};
+      const int texel=y*4+x;
+      for(int corner=0;corner<4;corner++)if(coefficients[corner]){
+        const int slot=count[texel]++;
+        node[texel][slot]=nodes[corner];
+        coef[texel][slot]=coefficients[corner];
+      }
+    }
+    for(int index=0;index<nnodes;index++){
+      affected_count[index]=0;
+      for(int texel=0;texel<16;texel++)
+        for(int slot=0;slot<count[texel];slot++)
+          if(node[texel][slot]==index)affected[index][affected_count[index]++]=texel;
+    }
+  }
+};
+constexpr SparseGrid SPARSE_GRID_3x2(3,2);
+constexpr SparseGrid SPARSE_GRID_2x3(2,3);
+struct SparseDualMode {
+  uint16_t mode;
+  const SparseGrid* grid;
+  ise::Format format;
+  int count;
+  const int* values;
+  const uint8_t* scramble;
+  const uint8_t* unscramble;
+};
+constexpr SparseDualMode SPARSE_DUAL_MODES[]={
+  {SPARSE_DUAL_MODE_12,&SPARSE_GRID_3x2,{2,1,0},12,WEIGHTS12,SCRAMBLE12,UNSCRAMBLE12},
+  {SPARSE_DUAL_MODE_10,&SPARSE_GRID_2x3,{1,0,1},10,WEIGHTS10,SCRAMBLE10,UNSCRAMBLE10},
+};
+const SparseDualMode* sparse_dual_mode(uint16_t mode){
+  for(const SparseDualMode& entry:SPARSE_DUAL_MODES)if(entry.mode==mode)return &entry;
+  return nullptr;
+}
+/*
+  ASTC ISE stream bit count, matching astcenc get_ise_sequence_bitcount. The
+  generic ise::bit_count undercounts a truncated tail of two or more characters,
+  which is exactly the 12-value sparse weight stream, and that count sets the
+  second-plane component position.
+*/
+int weight_stream_bits(const ise::Format& format,int count){
+  if(format.trits)return ((5*format.bits+8)*count+4)/5;
+  if(format.quints)return ((3*format.bits+7)*count+2)/3;
+  return count*format.bits;
 }
 void try_dual_plane(const Pixel* pixels,bool opaque,int component,Pixel low,Pixel high,
                     uint32_t& best_error,Byte* output){
@@ -379,7 +575,7 @@ void try_dual_plane(const Pixel* pixels,bool opaque,int component,Pixel low,Pixe
       Pixel ordered_low=low,ordered_high=high;
       Byte ordered_grid[16];std::copy_n(grid,16,ordered_grid);
       order_endpoints(ordered_low,ordered_high,ordered_grid,RGBA_WEIGHTS);
-      pack_block(ordered_low,ordered_high,opaque,ordered_grid,RGBA_WEIGHTS,output);
+      pack_block(ordered_low,ordered_high,opaque,ordered_grid,RGBA_WEIGHTS,ENDPOINTS_Q256,output);
       output[0]=Byte(DUAL_BLOCK_MODE);
       output[1]=Byte((output[1]&0xf8u)|(DUAL_BLOCK_MODE>>8));
       bits(output,94,2,unsigned(component));
@@ -392,6 +588,262 @@ void try_dual_plane(const Pixel* pixels,bool opaque,int component,Pixel low,Pixe
     }
   }
 }
+// Bilinear weight (0..64) for one sparse-grid plane. Same rounding as Infill.
+int sparse_weight(const SparseGrid& grid,int texel,const Byte* levels,const int* values){
+  int sum=8;
+  for(int slot=0;slot<grid.count[texel];slot++)
+    sum+=grid.coef[texel][slot]*values[levels[grid.node[texel][slot]]];
+  return sum>>4;
+}
+/*
+  Seed a sparse plane from the source projection onto the endpoint axis, in the
+  spirit of initialize_grid for the dense grids. A coordinate descent started
+  from an all-zero grid can lock onto a poor local minimum on smooth ramps.
+*/
+void initialize_sparse_plane(const Pixel* pixels,int component,bool second,
+                             const SparseGrid& grid,int count,const int* values,
+                             const Pixel& low,const Pixel& high,Byte* levels){
+  const Byte* first=reinterpret_cast<const Byte*>(&low);
+  const Byte* last=reinterpret_cast<const Byte*>(&high);
+  int target[16];
+  for(int texel=0;texel<16;texel++){
+    const Byte* source=reinterpret_cast<const Byte*>(pixels+texel);
+    int dot=0,denominator=0;
+    for(int channel=0;channel<4;channel++){
+      if(second!=(channel==component))continue;
+      const int direction=int(last[channel])-first[channel];
+      dot+=(int(source[channel])-first[channel])*direction;
+      denominator+=direction*direction;
+    }
+    const int projected=denominator?int(std::lround(64.0*dot/denominator)):0;
+    target[texel]=std::clamp(projected,0,64);
+  }
+  for(int index=0;index<grid.nnodes;index++){
+    const int texels=grid.affected_count[index];
+    int sum=0;
+    for(int slot=0;slot<texels;slot++)sum+=target[grid.affected[index][slot]];
+    const int average=texels?sum/texels:0;
+    int nearest=0;
+    for(int level=1;level<count;level++)
+      if(std::abs(average-values[level])<std::abs(average-values[nearest]))nearest=level;
+    levels[index]=Byte(nearest);
+  }
+}
+/*
+  One coordinate-descent plane fit. Plane 0 (second=false) reconstructs every
+  channel except `component`; plane 1 (second=true) reconstructs only
+  `component`. The planes act on disjoint channels, so for fixed endpoints they
+  can be fitted independently.
+*/
+void assign_sparse_plane(const Pixel* pixels,int component,bool second,
+                         const SparseGrid& grid,const int* values,int count,
+                         const Pixel& low,const Pixel& high,Byte* levels){
+  Pixel palette[65];
+  for(int weight=0;weight<=64;weight++)palette[weight]=interpolate(low,high,weight);
+  for(int index=0;index<grid.nnodes;index++){
+    int best_level=levels[index];
+    uint32_t best=UINT32_MAX;
+    for(int level=0;level<count;level++){
+      levels[index]=Byte(level);
+      uint32_t error=0;
+      for(int slot=0;slot<grid.affected_count[index];slot++){
+        const int texel=grid.affected[index][slot];
+        const Pixel& decoded=palette[sparse_weight(grid,texel,levels,values)];
+        const Byte* source=reinterpret_cast<const Byte*>(pixels+texel);
+        const Byte* reconstructed=reinterpret_cast<const Byte*>(&decoded);
+        if(second){
+          const int difference=int(source[component])-reconstructed[component];
+          error+=uint32_t(difference*difference);
+        }else{
+          for(int channel=0;channel<4;channel++)if(channel!=component){
+            const int difference=int(source[channel])-reconstructed[channel];
+            error+=uint32_t(difference*difference);
+          }
+        }
+      }
+      if(error<best){best=error;best_level=level;}
+    }
+    levels[index]=Byte(best_level);
+  }
+}
+// Per-channel weighted endpoint fit. Each channel uses its own plane's weights;
+// opaque alpha keeps the pinned 255 endpoints.
+void refine_sparse_endpoints(const Pixel* pixels,int component,const Byte* primary,
+                             const Byte* secondary,const SparseGrid& grid,
+                             const int* values,bool opaque,Pixel& low,Pixel& high){
+  int weight[2][16];
+  for(int texel=0;texel<16;texel++){
+    weight[0][texel]=sparse_weight(grid,texel,primary,values);
+    weight[1][texel]=sparse_weight(grid,texel,secondary,values);
+  }
+  Byte* first=reinterpret_cast<Byte*>(&low);
+  Byte* last=reinterpret_cast<Byte*>(&high);
+  const int channels=opaque?3:4;
+  for(int channel=0;channel<channels;channel++){
+    const int* plane=channel==component?weight[1]:weight[0];
+    int weight_sum=0,weight_squared_sum=0,color_sum=0,weighted_sum=0;
+    for(int texel=0;texel<16;texel++){
+      const int value=int(reinterpret_cast<const Byte*>(pixels+texel)[channel]);
+      const int texel_weight=plane[texel];
+      weight_sum+=texel_weight;weight_squared_sum+=texel_weight*texel_weight;
+      color_sum+=value;weighted_sum+=value*texel_weight;
+    }
+    const float first_squared=float(16*4096-128*weight_sum+weight_squared_sum);
+    const float cross=float(64*weight_sum-weight_squared_sum),last_squared=float(weight_squared_sum);
+    const float determinant=first_squared*last_squared-cross*cross;
+    if(determinant<=0.0f)continue;
+    const float inverse=1.0f/determinant;
+    const float first_sum=float(64*color_sum-weighted_sum)*64.0f;
+    const float last_sum=float(weighted_sum)*64.0f;
+    float first_value=(first_sum*last_squared-last_sum*cross)*inverse;
+    float last_value=(last_sum*first_squared-first_sum*cross)*inverse;
+    if(first_value<0.0f||first_value>255.0f){
+      first_value=std::clamp(first_value,0.0f,255.0f);
+      if(last_squared>0.0f)last_value=(last_sum-first_value*cross)/last_squared;
+    }
+    if(last_value<0.0f||last_value>255.0f){
+      last_value=std::clamp(last_value,0.0f,255.0f);
+      if(first_squared>0.0f)first_value=(first_sum-last_value*cross)/first_squared;
+    }
+    first[channel]=clamp8(int(std::lround(first_value)));
+    last[channel]=clamp8(int(std::lround(last_value)));
+  }
+  if(opaque){low.a=255;high.a=255;}
+}
+// Pack one sparse dual-plane candidate, then score the packed bytes through the
+// decoder so search and decode can never disagree about the bitstream.
+uint32_t score_sparse_dual(const Pixel* pixels,const SparseDualMode& mode,const SparseGrid& grid,
+                           int component,const Pixel& low,const Pixel& high,
+                           const Byte* primary,const Byte* secondary,Byte* output,int max_error[4]){
+  std::memset(output,0,16);
+  bits(output,0,11,mode.mode);
+  bits(output,13,4,12);
+  const Byte* first=reinterpret_cast<const Byte*>(&low);
+  const Byte* last=reinterpret_cast<const Byte*>(&high);
+  uint8_t values[8];
+  for(int channel=0;channel<4;channel++){
+    values[2*channel]=Byte(first[channel]);
+    values[2*channel+1]=Byte(last[channel]);
+  }
+  ise::pack(ENDPOINTS_Q256.ise,8,values,output,17,false);
+  const int weight_bits=weight_stream_bits(mode.format,2*grid.nnodes);
+  bits(output,128-weight_bits-2,2,unsigned(component));
+  uint8_t sequence[12];
+  for(int index=0;index<grid.nnodes;index++){
+    sequence[2*index]=mode.scramble?mode.scramble[primary[index]]:primary[index];
+    sequence[2*index+1]=mode.scramble?mode.scramble[secondary[index]]:secondary[index];
+  }
+  ise::pack(mode.format,2*grid.nnodes,sequence,output,0,true);
+  Pixel decoded[16];
+  if(!native_astc_decode_block(output,4,decoded)){
+    for(int channel=0;channel<4;channel++)max_error[channel]=0x7fffffff;
+    return UINT32_MAX;
+  }
+  uint32_t error=0;
+  int worst[4]={0,0,0,0};
+  for(int texel=0;texel<16;texel++){
+    const Byte* source=reinterpret_cast<const Byte*>(pixels+texel);
+    const Byte* result=reinterpret_cast<const Byte*>(decoded+texel);
+    for(int channel=0;channel<4;channel++)
+      worst[channel]=std::max(worst[channel],std::abs(int(source[channel])-result[channel]));
+    error+=pixel_error(pixels[texel],decoded[texel]);
+  }
+  for(int channel=0;channel<4;channel++)max_error[channel]=worst[channel];
+  return error;
+}
+// Coordinate-descent / endpoint-refit rounds for the sparse dual-plane fit.
+#ifndef ASTC_SPARSE_PASSES
+#define ASTC_SPARSE_PASSES 3
+#endif
+// Reject a sparse candidate whose worst single channel error exceeds the block
+// it would replace. Total SSE alone can prefer a sparse block with a large
+// per-texel outlier; astcenc's fit does not expose that. Set 0 to disable.
+#ifndef ASTC_SPARSE_MAX_GUARD
+#define ASTC_SPARSE_MAX_GUARD 1
+#endif
+// Fit and pack one sparse dual-plane mode for one second-plane component.
+uint32_t fit_sparse_dual(const Pixel* pixels,bool opaque,const SparseDualMode& mode,
+                         int component,const int max_limit[4],Pixel low,Pixel high,Byte* output){
+  const SparseGrid& grid=*mode.grid;
+  Byte* first=reinterpret_cast<Byte*>(&low);
+  Byte* last=reinterpret_cast<Byte*>(&high);
+  first[component]=255;last[component]=0;
+  for(int texel=0;texel<16;texel++){
+    const Byte value=reinterpret_cast<const Byte*>(pixels+texel)[component];
+    first[component]=std::min(first[component],value);
+    last[component]=std::max(last[component],value);
+  }
+  if(opaque){low.a=255;high.a=255;}
+  Byte primary[8]{},secondary[8]{};
+  initialize_sparse_plane(pixels,component,false,grid,mode.count,mode.values,low,high,primary);
+  if(!(opaque&&component==3))
+    initialize_sparse_plane(pixels,component,true,grid,mode.count,mode.values,low,high,secondary);
+  uint32_t best_error=UINT32_MAX;
+  Pixel best_low=low,best_high=high;
+  Byte best_primary[8]{},best_secondary[8]{};
+  for(int pass=0;pass<ASTC_SPARSE_PASSES;pass++){
+    assign_sparse_plane(pixels,component,false,grid,mode.values,mode.count,low,high,primary);
+    if(!(opaque&&component==3))
+      assign_sparse_plane(pixels,component,true,grid,mode.values,mode.count,low,high,secondary);
+    refine_sparse_endpoints(pixels,component,primary,secondary,grid,mode.values,opaque,low,high);
+    Pixel ordered_low=low,ordered_high=high;
+    Byte ordered_primary[8],ordered_secondary[8];
+    std::copy_n(primary,8,ordered_primary);
+    std::copy_n(secondary,8,ordered_secondary);
+    if(int(low.r)+low.g+low.b>int(high.r)+high.g+high.b){
+      std::swap(ordered_low,ordered_high);
+      for(int index=0;index<grid.nnodes;index++){
+        ordered_primary[index]=Byte(mode.count-1-ordered_primary[index]);
+        ordered_secondary[index]=Byte(mode.count-1-ordered_secondary[index]);
+      }
+    }
+    int pass_max[4];
+    const uint32_t error=score_sparse_dual(pixels,mode,grid,component,ordered_low,ordered_high,
+                                           ordered_primary,ordered_secondary,output,pass_max);
+    bool within=true;
+    for(int channel=0;channel<4;channel++)if(pass_max[channel]>max_limit[channel]){within=false;break;}
+    if(error<best_error&&within){
+      best_error=error;best_low=ordered_low;best_high=ordered_high;
+      std::copy_n(ordered_primary,8,best_primary);
+      std::copy_n(ordered_secondary,8,best_secondary);
+    }
+  }
+  if(best_error==UINT32_MAX)return UINT32_MAX;
+  int final_max[4];
+  return score_sparse_dual(pixels,mode,grid,component,best_low,best_high,
+                           best_primary,best_secondary,output,final_max);
+}
+// Try both sparse modes for one component and keep the smallest packed error.
+void try_sparse_dual_planes(const Pixel* pixels,bool opaque,const Pixel& base_low,
+                            const Pixel& base_high,int component,uint32_t& best_error,
+                            Byte* output){
+#if ASTC_SPARSE_MAX_GUARD
+  // Cap every sparse candidate at the per-channel worst error of the block it
+  // would replace, so a lower total SSE cannot introduce a visible outlier in
+  // any single channel (RGB and alpha are tracked independently).
+  int max_limit[4]={0x7fffffff,0x7fffffff,0x7fffffff,0x7fffffff};
+  Pixel incumbent[16];
+  if(native_astc_decode_block(output,4,incumbent)){
+    for(int channel=0;channel<4;channel++)max_limit[channel]=0;
+    for(int texel=0;texel<16;texel++){
+      const Byte* source=reinterpret_cast<const Byte*>(pixels+texel);
+      const Byte* result=reinterpret_cast<const Byte*>(incumbent+texel);
+      for(int channel=0;channel<4;channel++)
+        max_limit[channel]=std::max(max_limit[channel],std::abs(int(source[channel])-result[channel]));
+    }
+  }
+#else
+  const int max_limit[4]={0x7fffffff,0x7fffffff,0x7fffffff,0x7fffffff};
+#endif
+  for(const SparseDualMode& mode:SPARSE_DUAL_MODES){
+    Byte candidate[16];
+    const uint32_t error=fit_sparse_dual(pixels,opaque,mode,component,max_limit,base_low,base_high,candidate);
+    if(error<best_error){
+      best_error=error;
+      std::copy_n(candidate,16,output);
+    }
+  }
+}
 }
 /*
   Two-partition encoding for difficult blocks, following the ASTC
@@ -401,47 +853,6 @@ void try_dual_plane(const Pixel* pixels,bool opaque,int component,Pixel low,Pixe
   10-bit seed, matched CEM type, endpoint values of partition 0 then 1 as
   channel-interleaved pairs (lo.p, hi.p per channel), weights at the top.
 */
-constexpr uint8_t ENDPOINT_UNQUANT8[8]={0,36,73,109,146,182,219,255};
-constexpr uint8_t ENDPOINT_UNQUANT12[12]={0,255,69,186,23,232,92,163,46,209,116,139};
-/*
-  Endpoint quantization scheme. `unquant` maps an ISE value to its stored byte
-  value; `pack` maps a byte to the nearest ISE value. Modular: add a table +
-  descriptor here and reference it from a TWO_PART_MODES entry to offer
-  another endpoint precision. Quantized endpoints are always exact `unquant`
-  values, so error evaluation and packing cannot disagree.
-*/
-struct EndpointQuant {
-  int levels;
-  const uint8_t* unquant; // ISE value -> byte value
-  const uint8_t* pack;    // byte -> ISE value; null = linear round
-  ise::Format ise;
-  int ise_of(int value)const{return pack?pack[value]:(value*(levels-1)+127)/255;}
-  Byte snap(int value)const{return unquant[ise_of(value)];}
-};
-// astcenc color_uquant_to_scrambled_pquant_tables[QUANT_12]; kept verbatim so
-// quantization ties break exactly like the reference encoder.
-constexpr uint8_t PACK_ENDPOINT_Q12[256]={
-    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  4,  4,  4,  4,
-    4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
-    4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,
-    8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  2,  2,  2,  2,  2,  2,
-    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
-    2,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,
-    6,  6,  6,  6,  6,  6,  6,  6, 10, 10, 10, 10, 10, 10, 10, 10,
-   10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
-   11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
-   11, 11, 11, 11, 11, 11, 11, 11,  7,  7,  7,  7,  7,  7,  7,  7,
-    7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  3,
-    3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,
-    3,  3,  3,  3,  3,  3,  9,  9,  9,  9,  9,  9,  9,  9,  9,  9,
-    9,  9,  9,  9,  9,  9,  9,  9,  9,  9,  9,  9,  9,  5,  5,  5,
-    5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,
-    5,  5,  5,  5,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
-};
-constexpr uint8_t ENDPOINT_UNQUANT16[16]={0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255};
-constexpr EndpointQuant ENDPOINTS_Q16{16,ENDPOINT_UNQUANT16,nullptr,{4,0,0}};
-constexpr EndpointQuant ENDPOINTS_Q8{8,ENDPOINT_UNQUANT8,nullptr,{3,0,0}};
-constexpr EndpointQuant ENDPOINTS_Q12{12,ENDPOINT_UNQUANT12,PACK_ENDPOINT_Q12,{2,1,0}};
 /*
   Two-partition block-mode implementations. Each entry is optional: remove an
   entry to stop emitting and accepting that mode (e.g. if its search cost is
@@ -522,6 +933,13 @@ constexpr bool CHROMA_BUDGET_GATE=true;
 #endif
 #ifndef ASTC_1P_DUAL
 #define ASTC_1P_DUAL 1
+#endif
+// Total-SSE floor above which the sparse dual-plane 0x79d/0x72d search runs.
+// These modes buy endpoint precision (QUANT_256 vs QUANT_8/192) with 10-12
+// weight levels, so they matter even on "low" one-partition error that the
+// 2P admission gate never reaches. 0 runs them on any imperfect block.
+#ifndef ASTC_SPARSE_GATE
+#define ASTC_SPARSE_GATE 0
 #endif
 constexpr uint32_t ADMISSION_GATE=ASTC_2P_GATE;
 /*
@@ -794,7 +1212,8 @@ void remap_grid(const Byte* source,const WeightEncoding& from,const WeightEncodi
 }
 void try_two_partitions(const Pixel* pixels,bool opaque,int footprint,const Infill& info,
                         Quality quality,const Pixel& base_low,const Pixel& base_high,
-                        const Byte* base_grid,uint32_t chroma_budget,uint32_t& best_error,
+                        const Byte* base_grid,const WeightEncoding& base_encoding,
+                        uint32_t chroma_budget,uint32_t& best_error,
                         int pca_iters,Byte* output){
   PROF_T(_tp0);
   PROF_C(g_prof_enter);
@@ -1005,7 +1424,7 @@ void try_two_partitions(const Pixel* pixels,bool opaque,int footprint,const Infi
     if(!endpoints)continue;
     const WeightEncoding& encoding=*mode.weights;
     Byte initial_grid[16];
-    remap_grid(base_grid,opaque?RGB_WEIGHTS:RGBA_WEIGHTS,encoding,initial_grid);
+    remap_grid(base_grid,base_encoding,encoding,initial_grid);
     for(int entry=0;entry<use_count;entry++){
       Candidate& c=cand[entry];
       PROF_C(g_prof_fits);
@@ -1062,34 +1481,25 @@ void try_two_partitions(const Pixel* pixels,bool opaque,int footprint,const Infi
   }
   PROF_A(g_prof_2p,_tp0);
 }
-void native_astc_encode_block(const Pixel* pixels,int footprint,Quality quality,Byte output[16]){
-  if(footprint!=4&&footprint!=6&&footprint!=8&&footprint!=10)throw Error("native ASTC unsupported footprint");
-  bool opaque=true,constant=true;
-  const uint32_t reference=u32(reinterpret_cast<const Byte*>(pixels));
-  for(int texel=0;texel<footprint*footprint;texel++){
-    opaque&=pixels[texel].a==255;
-    constant&=u32(reinterpret_cast<const Byte*>(pixels+texel))==reference;
-  }
-  const WeightEncoding& encoding=opaque?RGB_WEIGHTS:RGBA_WEIGHTS;
-  if(constant){
-    const Byte grid[16]{};
-    pack_block(pixels[0],pixels[0],opaque,grid,encoding,output);
-    return;
-  }
-  const Infill& info=infill_for(footprint);
+/*
+  Fit and score one single-partition encoding: returns the packed-block SSE and
+  leaves the winning endpoints/grid in out_low/out_high/out_grid. The caller
+  runs this once per registered SinglePartMode and keeps the minimum, so the
+  non-opaque path can choose between the 4-level 0x042, 5-level 0x052 and
+  8-level 0x053+CEM12 (QUANT_192 endpoints) forms.
+*/
+uint32_t fit_single_partition(const Pixel* pixels,bool opaque,int footprint,const Infill& info,
+                              const WeightEncoding& encoding,int pca_iters,int passes,
+                              Pixel& out_low,Pixel& out_high,Byte* out_grid){
   Pixel low{},high{};
-  PROF_T(_one_be);
-  const int pca_iters=quality==Quality::Fast?7:ASTC_PCA_ITERS;
   best_endpoints(pixels,info.size,low,high,pca_iters);
-  PROF_A(g_prof_1p_be,_one_be);
   Byte grid[16]{};
   if(footprint!=4)initialize_grid(pixels,footprint,low,high,encoding,grid);
   order_endpoints(low,high,grid,encoding);
   Pixel best_low=low,best_high=high;
   Byte best_grid[16]{};
+  std::copy_n(grid,16,best_grid);
   uint32_t best_error=UINT32_MAX;
-  const int passes=quality==Quality::Fast?0:(quality==Quality::Balanced?ASTC_1P_PASSES:4);
-  PROF_T(_one_pass);
   for(int pass=0;pass<=passes;pass++){
     const uint32_t error=assign_weights(pixels,low,high,info,encoding,grid);
     if(error>=best_error)break;
@@ -1099,10 +1509,47 @@ void native_astc_encode_block(const Pixel* pixels,int footprint,Quality quality,
     if(opaque){low.a=255;high.a=255;}
     order_endpoints(low,high,grid,encoding);
   }
-  PROF_A(g_prof_1p_pass,_one_pass);
-  pack_block(best_low,best_high,opaque,best_grid,encoding,output);
+  out_low=best_low;out_high=best_high;std::copy_n(best_grid,16,out_grid);
+  return best_error;
+}
+void native_astc_encode_block(const Pixel* pixels,int footprint,Quality quality,Byte output[16],bool sparse_dual){
+  if(footprint!=4&&footprint!=6&&footprint!=8&&footprint!=10)throw Error("native ASTC unsupported footprint");
+  bool opaque=true,constant=true;
+  const uint32_t reference=u32(reinterpret_cast<const Byte*>(pixels));
+  for(int texel=0;texel<footprint*footprint;texel++){
+    opaque&=pixels[texel].a==255;
+    constant&=u32(reinterpret_cast<const Byte*>(pixels+texel))==reference;
+  }
+  if(constant){
+    const WeightEncoding& encoding=opaque?RGB_WEIGHTS:RGBA_WEIGHTS;
+    const Byte grid[16]{};
+    pack_block(pixels[0],pixels[0],opaque,grid,encoding,ENDPOINTS_Q256,output);
+    return;
+  }
+  const Infill& info=infill_for(footprint);
+  const int pca_iters=quality==Quality::Fast?7:ASTC_PCA_ITERS;
+  const int passes=quality==Quality::Fast?0:(quality==Quality::Balanced?ASTC_1P_PASSES:4);
+  PROF_T(_one_be);
+  const SinglePartMode* chosen=&SINGLE_PART_MODES[0];
+  Pixel best_low{},best_high{};
+  Byte best_grid[16]{};
+  uint32_t best_error=UINT32_MAX;
+  const bool want_alpha=!opaque;
+  for(const SinglePartMode& mode:SINGLE_PART_MODES){
+    if(want_alpha!=(mode.weights->cem==12))continue;
+    Pixel low,high;Byte grid[16];
+    const uint32_t error=fit_single_partition(pixels,opaque,footprint,info,*mode.weights,
+                                              pca_iters,passes,low,high,grid);
+    if(error<best_error){
+      best_error=error;best_low=low;best_high=high;std::copy_n(grid,16,best_grid);
+      chosen=&mode;
+    }
+  }
+  PROF_A(g_prof_1p_be,_one_be);
+  const WeightEncoding& encoding=*chosen->weights;
+  pack_block(best_low,best_high,opaque,best_grid,encoding,*chosen->endpoints,output);
   PROF_T(_one_dual);
-  if(ASTC_1P_DUAL&&footprint==4&&quality!=Quality::Fast&&best_error>1024){
+  if(footprint==4&&quality!=Quality::Fast){
     uint32_t residual[4]{};
     Byte minimum[4]={255,255,255,255},maximum[4]{};
     for(int texel=0;texel<16;texel++){
@@ -1120,15 +1567,30 @@ void native_astc_encode_block(const Pixel* pixels,int footprint,Quality quality,
     for(int channel=0;channel<3;channel++)if(minimum[channel]!=maximum[channel]){
       if(component<0||residual[channel]>residual[component])component=channel;
     }
-    if(ASTC_DUAL_RGB&&component>=0&&best_error)try_dual_plane(pixels,opaque,component,best_low,best_high,best_error,output);
     Byte alpha_min=255,alpha_max=0;
     for(int texel=0;texel<16;texel++){
       const Byte* source=reinterpret_cast<const Byte*>(pixels+texel);
       alpha_min=std::min(alpha_min,source[3]);
       alpha_max=std::max(alpha_max,source[3]);
     }
-    if(ASTC_DUAL_ALPHA&&!opaque&&alpha_min!=alpha_max&&best_error)
-      try_dual_plane(pixels,false,3,best_low,best_high,best_error,output);
+    if(ASTC_1P_DUAL&&best_error>1024){
+      if(ASTC_DUAL_RGB&&component>=0&&best_error)try_dual_plane(pixels,opaque,component,best_low,best_high,best_error,output);
+      if(ASTC_DUAL_ALPHA&&!opaque&&alpha_min!=alpha_max&&best_error)
+        try_dual_plane(pixels,false,3,best_low,best_high,best_error,output);
+    }
+    // Sparse dual-plane modes: high-precision endpoints on a 3x2/2x3 weight
+    // grid. Try the varying channel (alpha when it varies, else the worst RGB
+    // channel) and the opposite plane assignment. Component 3 with a constant
+    // alpha is the common opaque-gradient case: plane 1 is inert and plane 0
+    // carries the whole RGB gradient at 8-bit endpoints.
+    if(sparse_dual&&best_error>uint32_t(ASTC_SPARSE_GATE)){
+      const int sparse_component=(!opaque&&alpha_min!=alpha_max)?3:component;
+      if(sparse_component>=0)
+        try_sparse_dual_planes(pixels,opaque,best_low,best_high,sparse_component,best_error,output);
+      const int alternate=sparse_component==3?component:3;
+      if(alternate>=0&&alternate!=sparse_component)
+        try_sparse_dual_planes(pixels,opaque,best_low,best_high,alternate,best_error,output);
+    }
   }
   PROF_A(g_prof_1p_dual,_one_dual);
   if(quality!=Quality::Fast&&best_error>ADMISSION_GATE){
@@ -1142,25 +1604,89 @@ void native_astc_encode_block(const Pixel* pixels,int footprint,Quality quality,
         current_rgb+=rgb_pixel_error(pixels[texel],decoded[texel]);
       }
     }
-    try_two_partitions(pixels,opaque,footprint,info,quality,best_low,best_high,best_grid,current_rgb,current,pca_iters,output);
+    try_two_partitions(pixels,opaque,footprint,info,quality,best_low,best_high,best_grid,encoding,current_rgb,current,pca_iters,output);
     PROF_A(g_prof_1p_entry,_one_entry);
   }
 }
-bool native_astc_transcode_bc1_opaque(const Byte bc1[8],Byte astc[16]){
+Pixel bc_color_to_pixel(uint16_t color,int alpha){
+  const int red=(color>>11)&31,green=(color>>5)&63,blue=color&31;
+  return {Byte((red<<3)|(red>>2)),Byte((green<<2)|(green>>4)),Byte((blue<<3)|(blue>>2)),Byte(alpha)};
+}
+bool native_astc_transcode_bc_color_alpha(const Byte bc1[8],bool force_four,int alpha,Byte astc[16]){
   const uint16_t first=u16(bc1),last=u16(bc1+2);
-  if(first<=last)return false;
-  auto expand=[](uint16_t color)->Pixel{
-    const int red=(color>>11)&31,green=(color>>5)&63,blue=color&31;
-    return {Byte((red<<3)|(red>>2)),Byte((green<<2)|(green>>4)),Byte((blue<<3)|(blue>>2)),255};
-  };
-  Pixel low=expand(first),high=expand(last);
+  // BC1 three-colour blocks (first<=last) carry a transparent selector and are
+  // never opaque. BC2/BC3 colour halves always decode as four-colour, so the
+  // caller passes force_four.
+  if(!force_four&&first<=last)return false;
+  Pixel low=bc_color_to_pixel(first,alpha<0?255:alpha),high=bc_color_to_pixel(last,alpha<0?255:alpha);
   const uint32_t selectors=u32(bc1+4);
   constexpr Byte mapping[4]={0,3,1,2};
   Byte grid[16];
   for(int texel=0;texel<16;texel++)grid[texel]=mapping[(selectors>>(2*texel))&3u];
   order_endpoints(low,high,grid,RGBA_WEIGHTS);
-  pack_block(low,high,true,grid,RGBA_WEIGHTS,astc);
+  pack_block(low,high,alpha<0,grid,RGBA_WEIGHTS,ENDPOINTS_Q256,astc);
   return true;
+}
+bool native_astc_transcode_bc1_opaque(const Byte bc1[8],Byte astc[16]){
+  const uint16_t first=u16(bc1),last=u16(bc1+2);
+  // The RGB4/CEM8 direct form carries no alpha endpoints, so the three-colour
+  // transparent-selector case cannot use it and must reject.
+  if(first<=last)return false;
+  Pixel low=bc_color_to_pixel(first,255),high=bc_color_to_pixel(last,255);
+  const uint32_t selectors=u32(bc1+4);
+  constexpr Byte mapping[4]={0,3,1,2};
+  Byte grid[16];
+  for(int texel=0;texel<16;texel++)grid[texel]=mapping[(selectors>>(2*texel))&3u];
+  order_endpoints(low,high,grid,RGB4_WEIGHTS);
+  pack_block(low,high,true,grid,RGB4_WEIGHTS,ENDPOINTS_Q256,astc);
+  return true;
+}
+/*
+  Search-free best-effort pack for ReencodeMode::Transcode (PATHWAY.md Phase 6).
+  The exact source-derived candidates cover the classes whose palette maps to a
+  single ASTC endpoint pair; this covers the rest (BC1 cut-out, BC2/BC3 binary
+  and multilevel alpha, and generated-mip pixels). Endpoints are the block's
+  per-channel min/max and the grid is a single weight assignment: no PCA
+  iterations, endpoint refinement, dual-plane or two-partition search. Only a
+  genuinely constant block is emitted flat, never a general average fallback.
+*/
+void native_astc_transcode_pixels(const Pixel* pixels,int footprint,Byte output[16]){
+  bool opaque=true,constant=true;
+  const uint32_t reference=u32(reinterpret_cast<const Byte*>(pixels));
+  Byte low[4]={255,255,255,255},high[4]={0,0,0,0};
+  for(int texel=0;texel<footprint*footprint;texel++){
+    const Byte* channels=reinterpret_cast<const Byte*>(pixels+texel);
+    opaque&=channels[3]==255;
+    constant&=u32(channels)==reference;
+    for(int channel=0;channel<4;channel++){
+      low[channel]=std::min(low[channel],channels[channel]);
+      high[channel]=std::max(high[channel],channels[channel]);
+    }
+  }
+  if(constant){
+    const WeightEncoding& encoding=opaque?RGB_WEIGHTS:RGBA_WEIGHTS;
+    const Byte grid[16]{};
+    pack_block(pixels[0],pixels[0],opaque,grid,encoding,ENDPOINTS_Q256,output);
+    return;
+  }
+  Pixel lo,hi;
+  std::memcpy(reinterpret_cast<Byte*>(&lo),low,4);
+  std::memcpy(reinterpret_cast<Byte*>(&hi),high,4);
+  if(opaque){lo.a=255;hi.a=255;}
+  // Opaque blocks use 0x053/CEM8 with its 8 weight levels and QUANT_256
+  // endpoints; alpha blocks use the CEM12 form (0x053, QUANT_192 endpoints)
+  // that the full encoder already prefers for single-plane alpha.
+  const WeightEncoding& encoding=opaque?RGB_WEIGHTS:RGBA8_WEIGHTS;
+  const EndpointQuant& endpoints=*single_partition_endpoints(encoding.mode,unsigned(encoding.cem));
+  const Infill& info=infill_for(footprint);
+  Byte grid[16]{};
+  if(footprint!=4)initialize_grid(pixels,footprint,lo,hi,encoding,grid);
+  assign_weights(pixels,lo,hi,info,encoding,grid);
+  // `lo`/`hi` are the per-channel extrema, so sum(lo.rgb) <= sum(hi.rgb) holds
+  // channel-wise and the blue-contraction swap in order_endpoints can never
+  // fire. The second assign_weights the generic fit uses after a possible swap
+  // would recompute the same grid, so it is skipped here.
+  pack_block(lo,hi,opaque,grid,encoding,endpoints,output);
 }
 bool native_astc_decode_block(const Byte input[16],int footprint,Pixel* pixels){
   if(footprint!=4&&footprint!=6&&footprint!=8&&footprint!=10)return false;
@@ -1207,8 +1733,41 @@ bool native_astc_decode_block(const Byte input[16],int footprint,Pixel* pixels){
     return true;
   }
   if(partcount)return false;
+  if(const SparseDualMode* sparse=sparse_dual_mode(uint16_t(mode))){
+    if(cem!=12||footprint!=4)return false;
+    const SparseGrid& grid=*sparse->grid;
+    uint8_t values[8];
+    if(!ise::unpack(ENDPOINTS_Q256.ise,8,input,17,false,values))return false;
+    Pixel low{0,0,0,255},high{0,0,0,255};
+    Byte* first=reinterpret_cast<Byte*>(&low);
+    Byte* last=reinterpret_cast<Byte*>(&high);
+    for(int channel=0;channel<4;channel++){
+      first[channel]=values[2*channel];
+      last[channel]=values[2*channel+1];
+    }
+    uncontract_if_needed(low,high);
+    const int weight_bits=weight_stream_bits(sparse->format,2*grid.nnodes);
+    const int component=int(getbits(input,128-weight_bits-2,2));
+    if(component>3)return false;
+    uint8_t sequence[12];
+    if(!ise::unpack(sparse->format,2*grid.nnodes,input,0,true,sequence))return false;
+    Byte primary[8]{},secondary[8]{};
+    for(int index=0;index<grid.nnodes;index++){
+      const unsigned first_value=sequence[2*index],second_value=sequence[2*index+1];
+      if(first_value>=unsigned(sparse->count)||second_value>=unsigned(sparse->count))return false;
+      primary[index]=sparse->unscramble?sparse->unscramble[first_value]:Byte(first_value);
+      secondary[index]=sparse->unscramble?sparse->unscramble[second_value]:Byte(second_value);
+    }
+    for(int texel=0;texel<16;texel++){
+      Pixel result=interpolate(low,high,sparse_weight(grid,texel,primary,sparse->values));
+      const Pixel component_value=interpolate(low,high,sparse_weight(grid,texel,secondary,sparse->values));
+      reinterpret_cast<Byte*>(&result)[component]=reinterpret_cast<const Byte*>(&component_value)[component];
+      pixels[texel]=result;
+    }
+    return true;
+  }
   if(getbits(input,11,2)!=0)return false;
-  const WeightEncoding* encoding=mode==DUAL_BLOCK_MODE?nullptr:encoding_from_mode(uint16_t(mode));
+  const WeightEncoding* encoding=mode==DUAL_BLOCK_MODE?nullptr:encoding_from_mode(uint16_t(mode),cem);
   if(mode!=DUAL_BLOCK_MODE){
     if(!encoding)return false;
     if(cem!=unsigned(encoding->cem))return false;
@@ -1219,9 +1778,14 @@ bool native_astc_decode_block(const Byte input[16],int footprint,Pixel* pixels){
   Pixel low{0,0,0,255},high{0,0,0,255};
   Byte* first=reinterpret_cast<Byte*>(&low);
   Byte* last=reinterpret_cast<Byte*>(&high);
-  for(int channel=0;channel<(cem==8?3:4);channel++){
-    first[channel]=Byte(getbits(input,17+channel*16,8));
-    last[channel]=Byte(getbits(input,25+channel*16,8));
+  const EndpointQuant& endpoints=*single_partition_endpoints(uint16_t(mode),cem);
+  const int endpoint_channels=cem==8?3:4;
+  uint8_t values[16];
+  if(!ise::unpack(endpoints.ise,endpoint_channels*2,input,17,false,values))return false;
+  for(int channel=0;channel<endpoint_channels;channel++){
+    const int ise_low=values[2*channel],ise_high=values[2*channel+1];
+    first[channel]=endpoints.unquant?endpoints.unquant[ise_low]:Byte(ise_low);
+    last[channel]=endpoints.unquant?endpoints.unquant[ise_high]:Byte(ise_high);
   }
   uncontract_if_needed(low,high);
   Byte grid[16]{};
@@ -1240,6 +1804,22 @@ bool native_astc_decode_block(const Byte input[16],int footprint,Pixel* pixels){
   if(!decode_weights_ise(input,*encoding,grid))return false;
   const Infill& info=infill_for(footprint);
   for(int texel=0;texel<info.size;texel++)pixels[texel]=interpolate(low,high,info.weight(texel,grid,*encoding));
+  return true;
+}
+bool native_astc_block_error(const Pixel* source,int footprint,const Byte input[16],BlockError* error){
+  if(footprint!=4&&footprint!=6&&footprint!=8&&footprint!=10)return false;
+  Pixel decoded[100];
+  if(!native_astc_decode_block(input,footprint,decoded))return false;
+  uint32_t rgb=0,alpha=0,rgba=0;
+  for(int texel=0;texel<footprint*footprint;texel++){
+    const int red=int(source[texel].r)-decoded[texel].r;
+    const int green=int(source[texel].g)-decoded[texel].g;
+    const int blue=int(source[texel].b)-decoded[texel].b;
+    const int a=int(source[texel].a)-decoded[texel].a;
+    const uint32_t color=uint32_t(red*red+green*green+blue*blue);
+    rgb+=color;alpha+=uint32_t(a*a);rgba+=color+uint32_t(a*a);
+  }
+  if(error)*error={rgb,alpha,rgba};
   return true;
 }
 }

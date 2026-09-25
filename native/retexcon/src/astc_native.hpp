@@ -6,11 +6,27 @@ namespace rtc {
 // two binary weight planes on 4x4 blocks for independent color/alpha detail.
 // Weight and endpoint streams use bounded integer sequence encoding where the
 // block modes call for it. This is NOT a full-featured ASTC encoder or decoder.
-void native_astc_encode_block(const Pixel* rgba,int footprint,Quality quality,Byte out[16]);
+void native_astc_encode_block(const Pixel* rgba,int footprint,Quality quality,Byte out[16],bool sparse_dual=true);
 // Decodes only the native subset and LDR void-extent blocks. Returns false for
 // legal ASTC blocks encoded using unsupported grid/modes.
 // Direct 4-color opaque BC1 to native ASTC 4x4 endpoint/selector representation.
 // Returns false for 3-color/transparent blocks.
 bool native_astc_transcode_bc1_opaque(const Byte bc1[8],Byte astc[16]);
+// Shared BC2/BC3 colour-half transcode. `force_four` decodes first<=last as the
+// four-colour palette BC2/BC3 mandate; `alpha` >= 0 pins both endpoint alphas to
+// a constant (BC2/BC3 constant-alpha blocks), -1 keeps opaque 255.
+bool native_astc_transcode_bc_color_alpha(const Byte bc1[8],bool force_four,int alpha,Byte astc[16]);
+// Search-free best-effort pack for ReencodeMode::Transcode: one fixed
+// single-partition candidate from the pixels (per-channel min/max endpoints,
+// one weight assignment), no PCA iterations, partition ranking or candidate
+// search. Constant blocks take the constant form; nothing else is flattened.
+void native_astc_transcode_pixels(const Pixel* rgba,int footprint,Byte astc[16]);
 bool native_astc_decode_block(const Byte input[16],int footprint,Pixel* out);
+// Source-relative error of a packed native ASTC block against the decoded source
+// pixels it was built from (PATHWAY.md Phase 1). All fields are summed squared
+// channel error; `rgb` omits alpha and `rgba` includes it. Returns false when the
+// block is outside the native subset, so callers must treat a false result as
+// "cannot score" rather than "zero error".
+struct BlockError {uint32_t rgb{};uint32_t alpha{};uint32_t rgba{};};
+bool native_astc_block_error(const Pixel* source,int footprint,const Byte input[16],BlockError* error);
 }

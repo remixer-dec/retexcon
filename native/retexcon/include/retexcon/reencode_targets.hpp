@@ -7,41 +7,73 @@
 
 namespace rtc {
 
-// Native target indices are part of the Texture Lab ABI: the Kotlin target
-// list, the JNI bridge and the hot-swap reencoder plugin all resolve the same
-// index. Indices 0..5 are the original Native formats, 6..9 the Arm ASTC
-// formats, and 10+ carry an explicit thread policy so single- and
-// multi-threaded encodes can be selected per render.
+// Reencode requests cross the JNI and hot-swap plugin ABI as a single packed
+// 32-bit value. Previously each (format, mode, thread) combination was a fixed
+// index; packing lets the ASTC-only settings - mode and thread count - be
+// chosen independently of the output format instead of exploding the target
+// list.
 //
-// threads: 0 = auto (hardware concurrency), otherwise an explicit upper bound.
+// Layout (low to high):
+//   bits 0..3  Format (0..5)
+//   bits 4..5  ReencodeMode (0 Convert, 1 Soft, 2 Transcode)
+//   bits 6..8  thread code (0 auto, 1->1, 2->2, 3->4, 4->8)
+//   bit  9     AstcBackend (0 Native, 1 Arm)
+//   bit  10    sparse dual-plane HP search
+// All other bits must be zero; the decoder rejects anything else.
+constexpr uint32_t kReencodeRequestMask = 0x7ffu;
+
+constexpr unsigned encode_reencode_threads(unsigned threads) {
+  switch (threads) {
+    case 1: return 1;
+    case 2: return 2;
+    case 4: return 3;
+    case 8: return 4;
+    default: return 0;  // 0/auto
+  }
+}
+constexpr unsigned decode_reencode_threads(unsigned code) {
+  return code == 0 ? 0u : (1u << (code - 1));
+}
+
+constexpr uint32_t encode_reencode_request(Format format, ReencodeMode mode, unsigned threads,
+                                           AstcBackend backend, bool sparse = false) {
+  return (uint32_t(format) & 0xfu) |
+         ((uint32_t(mode) & 0x3u) << 4) |
+         ((encode_reencode_threads(threads) & 0x7u) << 6) |
+         ((uint32_t(backend) & 0x1u) << 9) |
+         (sparse ? (1u << 10) : 0u);
+}
+
+// Runtime request descriptor. `valid` is false for an out-of-range format/mode,
+// an unknown thread code, or set bits outside the defined layout.
 struct ReencodeTargetSpec {
   Format format;
   AstcBackend backend;
   unsigned threads;
+  ReencodeMode mode;
   bool valid;
+  bool sparse_dual;
 };
 
-constexpr unsigned kReencodeTargetCount = 14;
-
-constexpr ReencodeTargetSpec reencode_target_spec(unsigned index) {
-  switch (index) {
-    case 0: return {Format::ASTC4x4, AstcBackend::Native, 4, true};
-    case 1: return {Format::ASTC6x6, AstcBackend::Native, 4, true};
-    case 2: return {Format::ASTC8x8, AstcBackend::Native, 4, true};
-    case 3: return {Format::ASTC10x10, AstcBackend::Native, 4, true};
-    case 4: return {Format::ETC2_RGB8A1, AstcBackend::Native, 4, true};
-    case 5: return {Format::ETC1_RGB8, AstcBackend::Native, 4, true};
-    case 6: return {Format::ASTC4x4, AstcBackend::Arm, 2, true};
-    case 7: return {Format::ASTC6x6, AstcBackend::Arm, 2, true};
-    case 8: return {Format::ASTC8x8, AstcBackend::Arm, 2, true};
-    case 9: return {Format::ASTC10x10, AstcBackend::Arm, 2, true};
-    case 10: return {Format::ASTC4x4, AstcBackend::Native, 1, true};
-    case 11: return {Format::ASTC4x4, AstcBackend::Native, 0, true};
-    case 12: return {Format::ASTC4x4, AstcBackend::Arm, 1, true};
-    case 13: return {Format::ASTC4x4, AstcBackend::Arm, 0, true};
-    default: return {Format::ASTC4x4, AstcBackend::Native, 0, false};
-  }
+constexpr ReencodeTargetSpec reencode_spec_from_request(uint32_t request) {
+  const unsigned format = request & 0xfu;
+  const unsigned mode = (request >> 4) & 0x3u;
+  const unsigned thread_code = (request >> 6) & 0x7u;
+  const unsigned backend = (request >> 9) & 0x1u;
+  const bool sparse = (request >> 10) & 0x1u;
+  const bool valid = (request & ~kReencodeRequestMask) == 0 &&
+                     format <= uint32_t(Format::ETC1_RGB8) &&
+                     mode <= uint32_t(ReencodeMode::Transcode) &&
+                     thread_code <= 4;
+  return {Format(format), AstcBackend(backend), decode_reencode_threads(thread_code),
+          ReencodeMode(mode), valid, sparse};
 }
+
+static_assert(encode_reencode_request(Format::ASTC6x6, ReencodeMode::Soft, 4, AstcBackend::Native) ==
+              (1u | (1u << 4) | (3u << 6)));
+static_assert(reencode_spec_from_request(encode_reencode_request(
+                  Format::ASTC4x4, ReencodeMode::Transcode, 8, AstcBackend::Arm, true))
+                  .threads == 8);
 
 // Resolve a target's thread policy into rtc::Options::threads. Zero means let
 // the pipeline pick (hardware concurrency, capped by its memory reservation

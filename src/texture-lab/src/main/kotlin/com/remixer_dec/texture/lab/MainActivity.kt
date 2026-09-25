@@ -13,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import com.remixer_dec.texture.core.ReencodeOptions
 import com.remixer_dec.texture.core.ReencodeTarget
 import com.remixer_dec.texture.core.TextureSelection
 import java.io.ByteArrayOutputStream
@@ -21,9 +22,11 @@ import java.util.concurrent.ExecutionException
 class MainActivity : Activity() {
     private lateinit var preview: TexturePreviewView
     private lateinit var status: TextView
-    private lateinit var logView: TextView
+    private lateinit var timingOverlay: TextView
     private lateinit var textureSpinner: Spinner
     private lateinit var targetSpinner: Spinner
+    private lateinit var modeSpinner: Spinner
+    private lateinit var threadsSpinner: Spinner
     private lateinit var instancesSpinner: Spinner
     private lateinit var zoomSpinner: Spinner
     private lateinit var renderButton: Button
@@ -38,9 +41,10 @@ class MainActivity : Activity() {
     private var sourceName = ""
     private var selections = emptyList<TextureSelection>()
     private var targets = emptyList<ReencodeTarget>()
+    private var modeValues = listOf("raw")
+    private var threadValues = listOf(0)
     private var originalTexture: com.remixer_dec.texture.core.GpuTexture? = null
     private var outputTexture: com.remixer_dec.texture.core.GpuTexture? = null
-    private val logDateFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
     private val pluginLogListener: (List<PluginLogEntry>) -> Unit = { entries ->
         runOnUiThread { onPluginLogChanged(entries) }
     }
@@ -54,11 +58,14 @@ class MainActivity : Activity() {
             setPadding(24, 16, 24, 16)
             text = labApplication.statusText()
         }
-        logView = TextView(this).apply {
-            textSize = 12f
-            setPadding(24, 4, 24, 16)
+        timingOverlay = TextView(this).apply {
+            setTextColor(android.graphics.Color.WHITE)
+            setShadowLayer(1f, 1f, 1f, android.graphics.Color.BLACK)
             typeface = android.graphics.Typeface.MONOSPACE
-            text = "No hot-swap events yet."
+            textSize = 13f
+            gravity = Gravity.END
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            text = timingPlaceholder()
         }
         apiHostSpinner = Spinner(this).apply {
             onItemSelectedListener = SimpleItemSelectedListener {
@@ -73,7 +80,12 @@ class MainActivity : Activity() {
         textureSpinner = Spinner(this).apply {
             onItemSelectedListener = SimpleItemSelectedListener { refreshTargets() }
         }
-        targetSpinner = Spinner(this)
+        targetSpinner = Spinner(this).apply {
+            onItemSelectedListener = SimpleItemSelectedListener { refreshSettingsSpinners() }
+        }
+        modeSpinner = Spinner(this)
+        threadsSpinner = Spinner(this)
+        refreshSettingsSpinners()
         originalButton = Button(this).apply {
             text = "Hold to show original"
             isEnabled = false
@@ -175,26 +187,32 @@ class MainActivity : Activity() {
             addView(targetSpinner, matchWidth())
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
+                addView(optionColumn("ASTC mode", modeSpinner), LinearLayout.LayoutParams(0, -2, 1f))
+                addView(optionColumn("Threads", threadsSpinner), LinearLayout.LayoutParams(0, -2, 1f))
+            }, matchWidth())
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
                 addView(optionColumn("Instances", instancesSpinner), LinearLayout.LayoutParams(0, -2, 1f))
                 addView(optionColumn("Zoom", zoomSpinner), LinearLayout.LayoutParams(0, -2, 1f))
             }, matchWidth())
             addView(renderButton, matchWidth())
         }
         val statusScroll = ScrollView(this).apply {
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(status, ViewGroup.LayoutParams(-1, -2))
-                addView(label("Log"), ViewGroup.LayoutParams(-1, -2))
-                addView(logView, ViewGroup.LayoutParams(-1, -2))
-            })
+            addView(status, ViewGroup.LayoutParams(-1, -2))
+        }
+        val previewFrame = android.widget.FrameLayout(this).apply {
+            addView(preview, android.widget.FrameLayout.LayoutParams(-1, -1))
+            val overlayParams = android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.BOTTOM)
+            overlayParams.setMargins(dp(8), dp(8), dp(8), dp(8))
+            addView(timingOverlay, overlayParams)
         }
         setContentView(
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.TOP
                 addView(controls, ViewGroup.LayoutParams(-1, -2))
-                addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
-                addView(statusScroll, LinearLayout.LayoutParams(-1, dp(190)))
+                addView(previewFrame, LinearLayout.LayoutParams(-1, 0, 1f))
+                addView(statusScroll, LinearLayout.LayoutParams(-1, dp(170)))
             },
         )
     }
@@ -205,7 +223,6 @@ class MainActivity : Activity() {
         labApplication.engine.attachRenderer(preview)
         refreshApiHosts()
         labApplication.addPluginLogListener(pluginLogListener)
-        renderPluginLog(labApplication.pluginLog())
         if (::serverButton.isInitialized) serverButton.text = serverButtonLabel()
         if (sourceBytes == null) status.text = labApplication.statusText()
     }
@@ -317,6 +334,7 @@ class MainActivity : Activity() {
         try {
             targets = labApplication.engine.targets(bytes, selection)
             targetSpinner.adapter = spinnerAdapter(targets.map { it.label })
+            refreshSettingsSpinners()
             renderButton.isEnabled = targets.isNotEmpty()
             if (targets.isEmpty()) {
                 status.text = "${selection.label}: ${selection.sourceFormat}, ${selection.width}×${selection.height}, " +
@@ -328,16 +346,49 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun renderPluginLog(entries: List<PluginLogEntry>) {
-        logView.text = if (entries.isEmpty()) {
-            "No hot-swap events yet."
-        } else {
-            entries.asReversed().joinToString("\n") { "${logDateFormat.format(it.timestampMillis)}  ${it.text}" }
-        }
+    private fun refreshSettingsSpinners() {
+        val target = targets.getOrNull(targetSpinner.selectedItemPosition)
+        modeValues = target?.modes ?: listOf("raw")
+        threadValues = target?.threads ?: listOf(0)
+        modeSpinner.adapter = spinnerAdapter(modeValues.map(::modeLabel))
+        threadsSpinner.adapter = spinnerAdapter(threadValues.map(::threadLabel))
+        modeSpinner.isEnabled = modeValues.size > 1
+        threadsSpinner.isEnabled = threadValues.size > 1
     }
 
+    private fun modeLabel(mode: String): String = when (mode) {
+        "guided" -> "Guided (Soft)"
+        "transcode" -> "Transcode (lossy)"
+        else -> "Raw"
+    }
+
+    private fun threadLabel(threads: Int): String = if (threads == 0) "Auto" else threads.toString()
+
+    // Bottom-right overlay. `render` and `total` exclude the harness-only stages
+    // (RSS sampling and PNG encoding) so they reflect useful work; the residual
+    // decode/encode/render/similarity accounting is folded into `others`. Fixed
+    // label and value columns keep the block from moving between renders.
+    private fun timingText(result: LabResult): String {
+        val technical = result.frame.memory.memoryMs + result.frame.memory.pngMs
+        val total = (result.elapsedMs - technical).coerceAtLeast(0)
+        val render = (result.renderMs - technical).coerceAtLeast(0)
+        val others = (total - result.processing.decodeMs - result.processing.encodeMs - render).coerceAtLeast(0)
+        return listOf(
+            timingLine("total", total),
+            timingLine("decode", result.processing.decodeMs),
+            timingLine("encode", result.processing.encodeMs),
+            timingLine("render", render),
+            timingLine("others", others),
+        ).joinToString("\n")
+    }
+
+    private fun timingLine(label: String, value: Long): String =
+        label.padEnd(7) + value.toString().padStart(6) + " ms"
+
+    private fun timingPlaceholder(): String =
+        listOf("total", "decode", "encode", "render", "others").joinToString("\n") { timingLine(it, 0) }
+
     private fun onPluginLogChanged(entries: List<PluginLogEntry>) {
-        renderPluginLog(entries)
         if (sourceBytes != null) refreshTargets()
         status.text = labApplication.statusText()
     }
@@ -348,13 +399,18 @@ class MainActivity : Activity() {
         val target = targets.getOrNull(targetSpinner.selectedItemPosition) ?: return
         setBusy("Converting and rendering…")
         val instances = selectedInstances()
-        val future = labApplication.engine.submit(bytes, selectionIndex, target.id, instances, selectedZoom())
+        val options = ReencodeOptions(
+            mode = modeValues.getOrElse(modeSpinner.selectedItemPosition) { "raw" },
+            threads = threadValues.getOrElse(threadsSpinner.selectedItemPosition) { 0 },
+        )
+        val future = labApplication.engine.submit(bytes, selectionIndex, target.id, instances, selectedZoom(), options = options)
         Thread({
             try {
                 val result = future.get()
                 runOnUiThread {
                     renderButton.isEnabled = true
                     outputTexture = result.processing.reencoded.texture
+                    timingOverlay.text = timingText(result)
                     originalButton.isEnabled = originalTexture != null
                     val output = result.processing.reencoded
                     status.text = buildString {
@@ -368,7 +424,6 @@ class MainActivity : Activity() {
                         append("${result.similarity.maxChannelError}\n")
                         append("RGBA mean error: ${result.similarity.channelMeanAbsoluteError.joinToString(" / ") { "%.3f".format(it) }}\n")
                         append("RGBA max error: ${result.similarity.channelMaxError.joinToString(" / ")}\n")
-                        append("Elapsed: ${result.elapsedMs} ms\n")
                         append("Scene: ${result.frame.memory.instances} draws, one shared texture, ${selectedZoom()}× zoom\n")
                         append("Scene capture: ${result.frame.width}×${result.frame.height}; comparison: " +
                             "${result.frame.comparisonWidth}×${result.frame.comparisonHeight}\n")

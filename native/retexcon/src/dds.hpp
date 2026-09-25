@@ -30,5 +30,8 @@ using BCColorDecoder=void(*)(const Byte*,Pixel*,bool);
 void decode_bc_color_scalar(const Byte* color,Pixel* dst,bool force4);
 void decode_source_block(const DDS& file,const Level& level, uint32_t bx,uint32_t by,
                          Pixel* block,BCColorDecoder color,void* astc_worker,bool flip_rows);
+// Reconstructed-alpha class of a BC2/BC3 block, derived from source bytes only.
+enum class AlphaClass : uint8_t { Opaque, Constant, Binary, Multilevel };
+AlphaClass classify_bc_alpha(SourceCodec codec,const Byte* block,Byte* constant);
 int source_footprint(SourceCodec codec);
 }
