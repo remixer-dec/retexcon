@@ -3,7 +3,7 @@ set -euo pipefail
 
 PACKAGE=com.remixer_dec.texture.lab
 PORT=49322
-ENDPOINT="${TEXTURE_LAB_ENDPOINT:-http://127.0.0.1:$PORT}"
+ENDPOINT="${TEXTURE_LAB_ENDPOINT:-}"
 
 usage() {
   cat <<'EOF'
@@ -32,11 +32,16 @@ EOF
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 
 TOKEN="${TEXTURE_LAB_TOKEN:-}"
-if [ -z "${TEXTURE_LAB_ENDPOINT:-}" ]; then
-  command -v adb >/dev/null || { echo "adb is required when TEXTURE_LAB_ENDPOINT is unset" >&2; exit 1; }
-  adb forward "tcp:$PORT" "tcp:$PORT" >/dev/null
-  if [ -z "$TOKEN" ]; then
-    TOKEN="$(adb shell run-as "$PACKAGE" cat files/auth-token | tr -d '\r\n')"
+if [ -z "$ENDPOINT" ]; then
+  if command -v adb >/dev/null 2>&1; then
+    adb forward "tcp:$PORT" "tcp:$PORT" >/dev/null
+    ENDPOINT="http://127.0.0.1:$PORT"
+    if [ -z "$TOKEN" ]; then
+      TOKEN="$(adb shell run-as "$PACKAGE" cat files/auth-token | tr -d '\r\n')"
+    fi
+  else
+    # No LAN endpoint given and no adb: default to the device's LAN address.
+    ENDPOINT="http://192.168.172.153:$PORT"
   fi
 fi
 [ -n "$TOKEN" ] || { echo "Texture Lab token is unavailable; launch the app first" >&2; exit 1; }
@@ -159,10 +164,10 @@ case "$command_name" in
     for object in "$@"; do
       [ -f "$object" ] && [[ "$object" == *.o ]] || { echo "object is unavailable: $object" >&2; exit 1; }
     done
-    build_host="${TEXTURE_LAB_BUILD_HOST:-root@172.17.0.3}"
+    build_host="${TEXTURE_LAB_BUILD_HOST:-root@172.17.0.4}"
     build_port="${TEXTURE_LAB_BUILD_PORT:-2222}"
     build_key="${TEXTURE_LAB_BUILD_KEY:-/root/.ssh/id_dropbear}"
-    build_root="${TEXTURE_LAB_BUILD_ROOT:-/workspace/android-starter-texture-lab/hot-swap}"
+    build_root="${TEXTURE_LAB_BUILD_ROOT:-/workspace/retexcon/hot-swap}"
     plugin_id="$(sha256sum "$@" | sha256sum | cut -d' ' -f1)"
     remote_dir="$build_root/$plugin_id"
     ssh -i "$build_key" -p "$build_port" "$build_host" "mkdir -p '$remote_dir'"

@@ -7,20 +7,24 @@ TOOLCHAIN_ROOT="$NDK_ROOT/toolchains/llvm/prebuilt"
 HOST_TOOLCHAIN="$(find "$TOOLCHAIN_ROOT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 CXX="$HOST_TOOLCHAIN/bin/armv7a-linux-androideabi24-clang++"
 OUTPUT="$SCRIPT_DIR/src/texture-core/src/main/jniLibs/armeabi-v7a/libtexture_lab.so"
-TEXCONV="$SCRIPT_DIR/native/texconv"
-ARM_ASTC_VERSION="${TEXCONV_ARM_ASTC_VERSION:-5.7.0}"
-ARM_ASTC_SOURCE="${TEXCONV_ARM_ASTC_SOURCE:-$SCRIPT_DIR/.cache/astc-encoder-$ARM_ASTC_VERSION}"
+RETEXCON="$SCRIPT_DIR/native/retexcon"
+# Accept the pre-rebrand TEXCONV_* variable names so existing build invocations
+# cannot silently omit the Arm ASTC backend.
+WITH_ARM_ASTC="${RETEXCON_WITH_ARM_ASTC:-${TEXCONV_WITH_ARM_ASTC:-0}}"
+ARM_ASTC_VERSION="${RETEXCON_ARM_ASTC_VERSION:-${TEXCONV_ARM_ASTC_VERSION:-5.7.0}}"
+ARM_ASTC_SOURCE="${RETEXCON_ARM_ASTC_SOURCE:-${TEXCONV_ARM_ASTC_SOURCE:-$SCRIPT_DIR/.cache/astc-encoder-$ARM_ASTC_VERSION}}"
 
 [ -x "$CXX" ] || { echo "Android NDK ARMv7 compiler is unavailable: $CXX" >&2; exit 1; }
 export PATH="$HOST_TOOLCHAIN/bin:$PATH"
 mkdir -p "$(dirname "$OUTPUT")"
 
 extra_objects=()
-if [[ -n "${TEXCONV_EXTRA_OBJECTS:-}" ]]; then
-  read -r -a extra_objects <<< "$TEXCONV_EXTRA_OBJECTS"
+EXTRA_OBJECTS_VALUE="${RETEXCON_EXTRA_OBJECTS:-${TEXCONV_EXTRA_OBJECTS:-}}"
+if [[ -n "$EXTRA_OBJECTS_VALUE" ]]; then
+  read -r -a extra_objects <<< "$EXTRA_OBJECTS_VALUE"
   for object in "${extra_objects[@]}"; do
     [[ -f "$object" && "$object" == *.o ]] || {
-      echo "TEXCONV_EXTRA_OBJECTS must contain readable .o files: $object" >&2
+      echo "RETEXCON_EXTRA_OBJECTS must contain readable .o files: $object" >&2
       exit 1
     }
   done
@@ -28,17 +32,17 @@ fi
 
 sources=(
   "$SCRIPT_DIR/src/texture-core/src/main/cpp/texture_lab_jni.cpp"
-  "$TEXCONV/src/dds.cpp"
-  "$TEXCONV/src/etc.cpp"
-  "$TEXCONV/src/astc.cpp"
-  "$TEXCONV/src/astc_native.cpp"
-  "$TEXCONV/src/pipeline.cpp"
-  "$TEXCONV/src/cpu.cpp"
-  "$TEXCONV/src/cpu_neon.cpp"
+  "$RETEXCON/src/dds.cpp"
+  "$RETEXCON/src/etc.cpp"
+  "$RETEXCON/src/astc.cpp"
+  "$RETEXCON/src/astc_native.cpp"
+  "$RETEXCON/src/pipeline.cpp"
+  "$RETEXCON/src/cpu.cpp"
+  "$RETEXCON/src/cpu_neon.cpp"
 )
 
 arm_objects=()
-if [[ "${TEXCONV_WITH_ARM_ASTC:-0}" == "1" ]]; then
+if [[ "$WITH_ARM_ASTC" == "1" ]]; then
   if [[ ! -f "$ARM_ASTC_SOURCE/Source/astcenc.h" ]]; then
     mkdir -p "$(dirname "$ARM_ASTC_SOURCE")"
     archive="$(mktemp "${TMPDIR:-/tmp}/astc-encoder.XXXXXX.tar.gz")"
@@ -58,15 +62,15 @@ if [[ "${TEXCONV_WITH_ARM_ASTC:-0}" == "1" ]]; then
 fi
 
 native_definitions=()
-native_includes=(-I"$TEXCONV/include" -I"$TEXCONV/src")
-if [[ "${TEXCONV_WITH_ARM_ASTC:-0}" == "1" ]]; then
-  native_definitions+=(-DTEXCONV_ARM_ASTC=1)
+native_includes=(-I"$RETEXCON/include" -I"$RETEXCON/src")
+if [[ "$WITH_ARM_ASTC" == "1" ]]; then
+  native_definitions+=(-DRETEXCON_ARM_ASTC=1)
   native_includes+=(-I"$ARM_ASTC_SOURCE/Source")
 fi
 
 "$CXX" \
   -std=c++20 -O3 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections \
-  "${native_definitions[@]}" -DTEXCONV_BUILD_NEON=1 -mfpu=neon \
+  "${native_definitions[@]}" -DRETEXCON_BUILD_NEON=1 -mfpu=neon \
   "${native_includes[@]}" \
   "${sources[@]}" \
   "${arm_objects[@]}" "${extra_objects[@]}" \

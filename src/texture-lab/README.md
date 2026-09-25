@@ -9,7 +9,7 @@ From the repository root:
 
 ```bash
 ./build.sh --texture-lab --debug
-TEXCONV_WITH_ARM_ASTC=1 ./build.sh --texture-lab --debug
+RETEXCON_WITH_ARM_ASTC=1 ./build.sh --texture-lab --debug
 ```
 
 The second build adds Arm astc-encoder 5.7.0 ASTC targets alongside the built-in
@@ -112,13 +112,13 @@ tools/texture-lab-client.sh status
 tools/texture-lab-client.sh plugin-reset
 ```
 
-Plugins implement `native/texconv/include/texconv/texture_lab_plugin.h` and
+Plugins implement `native/retexcon/include/retexcon/texture_lab_plugin.h` and
 return the existing `TCV1` result blob. This authenticated endpoint executes
 trusted native test code and must not ship in the production app.
 
 The integrated library accepts DXT1/DXT3/DXT5, RGB24, RGBX32, and RGBA32 DDS.
 Missing mip levels are generated through 1×1. The native library is moved into
-`native/texconv` and linked into `texture-core` before the APK is packaged.
+`native/retexcon` and linked into `texture-core` before the APK is packaged.
 
 ## Native encoder optimization
 

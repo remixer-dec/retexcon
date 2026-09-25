@@ -25,7 +25,7 @@ android-starter/
 │           └── kotlin/com/remixer_dec/starter/MainActivity.kt
 │   ├── texture-core/         # reusable DDS/reencoder contract and metrics
 │   └── texture-lab/          # temporary picker, GLES preview, and loopback API
-├── native/texconv/               # integrated DDS → ASTC/ETC C++ library
+├── native/retexcon/               # integrated DDS → ASTC/ETC C++ library
 └── webview/
     ├── single/index.html     # HTML + render function, Vue runtime inlined at build time
     └── vue-project/          # full Vite + Vue 3 + TS project

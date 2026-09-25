@@ -32,6 +32,13 @@ class TextureLabApiService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    fun stopServer() {
+        server?.close()
+        server = null
+        stopForeground(true)
+        stopSelf()
+    }
+
     private fun rebindServer() {
         server?.close()
         server = null
@@ -84,6 +91,12 @@ class TextureLabApiService : Service() {
 
         fun rebind(context: Context) {
             activeService.get()?.rebindServer() ?: start(context)
+        }
+
+        fun stop(context: Context) {
+            val service = activeService.get()
+            if (service != null) service.stopServer()
+            else context.stopService(Intent(context, TextureLabApiService::class.java))
         }
     }
 }

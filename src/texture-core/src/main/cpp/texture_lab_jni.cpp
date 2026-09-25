@@ -1,6 +1,7 @@
 #include <jni.h>
-#include <texconv/texconv.hpp>
-#include <texconv/texture_lab_plugin.h>
+#include <retexcon/retexcon.hpp>
+#include <retexcon/reencode_targets.hpp>
+#include <retexcon/texture_lab_plugin.h>
 
 #include "cpu.hpp"
 #include "dds.hpp"
@@ -89,7 +90,9 @@ void throw_java(JNIEnv* env, const std::exception& error) {
 }
 
 std::vector<uint8_t> convert(const std::filesystem::path& path, int target, int quality) {
-    if (target < 0 || target > 9) throw std::runtime_error("native target is out of range");
+    if (target < 0 || target >= int(rtc::kReencodeTargetCount)) throw std::runtime_error("native target is out of range");
+    const rtc::ReencodeTargetSpec spec = rtc::reencode_target_spec(unsigned(target));
+    if (!spec.valid) throw std::runtime_error("native target is out of range");
     if (quality < 0 || quality > 2) throw std::runtime_error("native quality is out of range");
     std::unique_lock<std::mutex> plugin_lock(plugin_mutex);
     PluginConvert plugin_convert = dynamic_plugin.convert ? dynamic_plugin.convert : texture_lab_reencoder_convert;
@@ -111,10 +114,9 @@ std::vector<uint8_t> convert(const std::filesystem::path& path, int target, int 
         if (external_result || external_size) throw std::runtime_error("external fallback returned unexpected data");
     }
     plugin_lock.unlock();
-    const int format_target = target >= 6 ? target - 6 : target;
-    if (format_target > 3 && target >= 6) throw std::runtime_error("Arm ASTC target is out of range");
+    const int format_target = int(spec.format);
     std::vector<MipOutput> levels;
-    const tc::DDS source(path);
+    const rtc::DDS source(path);
     uint32_t width = source.levels.front().w;
     uint32_t height = source.levels.front().h;
     constexpr uint32_t footprints[] = {4, 6, 8, 10, 4, 4};
@@ -126,7 +128,7 @@ std::vector<uint8_t> convert(const std::filesystem::path& path, int target, int 
             ((uint64_t(height) + footprint - 1) / footprint);
         const uint64_t byte_count = block_count * bytes_per_block;
         if (byte_count + 12 > uint64_t(std::numeric_limits<jsize>::max()) - result_size) {
-            throw tc::Error("encoded mip chain exceeds the JNI byte-array limit");
+            throw rtc::Error("encoded mip chain exceeds the JNI byte-array limit");
         }
         result_size += size_t(byte_count) + 12;
         levels.push_back({width, height, std::vector<uint8_t>(size_t(byte_count))});
@@ -134,37 +136,37 @@ std::vector<uint8_t> convert(const std::filesystem::path& path, int target, int 
         width = std::max(1u, width / 2);
         height = std::max(1u, height / 2);
     }
-    tc::Options options;
+    rtc::Options options;
     options.input = path;
-    options.threads = std::min(target >= 6 ? 2u : 4u, std::max(1u, std::thread::hardware_concurrency()));
+    options.threads = rtc::reencode_thread_count(spec.threads);
     options.write_files = false;
     options.all_mips = true;
-    options.target_mask = tc::format_bit(tc::Format(format_target));
-    options.astc_backend = target >= 6 ? tc::AstcBackend::Arm : tc::AstcBackend::Native;
-    options.quality = tc::Quality(quality);
-    options.on_tile = [&](const tc::EncodedTile& tile) {
-        if (tile.format != tc::Format(format_target)) throw tc::Error("encoder returned an unexpected format");
-        if (tile.mip_count == 0 || tile.mip >= tile.mip_count) throw tc::Error("encoder returned invalid mip metadata");
-        if (levels.size() != tile.mip_count) throw tc::Error("encoder changed its mip count");
+    options.target_mask = rtc::format_bit(spec.format);
+    options.astc_backend = spec.backend;
+    options.quality = rtc::Quality(quality);
+    options.on_tile = [&](const rtc::EncodedTile& tile) {
+        if (tile.format != rtc::Format(format_target)) throw rtc::Error("encoder returned an unexpected format");
+        if (tile.mip_count == 0 || tile.mip >= tile.mip_count) throw rtc::Error("encoder returned invalid mip metadata");
+        if (levels.size() != tile.mip_count) throw rtc::Error("encoder changed its mip count");
         auto& level = levels[tile.mip];
         if (tile.block_width != footprint || tile.block_height != footprint) {
-            throw tc::Error("encoder changed its block footprint");
+            throw rtc::Error("encoder changed its block footprint");
         }
         const uint64_t blocks_x = (uint64_t(tile.level_width) + tile.block_width - 1) / tile.block_width;
         const uint64_t blocks_y = (uint64_t(tile.level_height) + tile.block_height - 1) / tile.block_height;
         const uint64_t level_bytes = blocks_x * blocks_y * bytes_per_block;
-        if (level_bytes > size_t(-1)) throw tc::Error("encoded mip exceeds addressable memory");
+        if (level_bytes > size_t(-1)) throw rtc::Error("encoded mip exceeds addressable memory");
         if (level.width != tile.level_width || level.height != tile.level_height) {
-            throw tc::Error("encoder changed mip dimensions");
+            throw rtc::Error("encoder changed mip dimensions");
         }
         if (level.bytes.size() != level_bytes || tile.x % footprint || tile.y % footprint ||
             uint64_t(tile.x) + tile.width > level.width || uint64_t(tile.y) + tile.height > level.height) {
-            throw tc::Error("encoder returned invalid tile bounds");
+            throw rtc::Error("encoder returned invalid tile bounds");
         }
         const size_t tile_blocks_x = (tile.width + tile.block_width - 1) / tile.block_width;
         const size_t tile_block_rows = (tile.height + tile.block_height - 1) / tile.block_height;
         const size_t expected = tile_blocks_x * tile_block_rows * bytes_per_block;
-        if (tile.byte_count != expected) throw tc::Error("encoder tile byte count is inconsistent");
+        if (tile.byte_count != expected) throw rtc::Error("encoder tile byte count is inconsistent");
         for (size_t row = 0; row < tile_block_rows; ++row) {
             const size_t destination_block = (size_t(tile.y / tile.block_height) + row) * size_t(blocks_x) +
                 size_t(tile.x / tile.block_width);
@@ -175,7 +177,7 @@ std::vector<uint8_t> convert(const std::filesystem::path& path, int target, int 
             );
         }
     };
-    tc::convert(options);
+    rtc::convert(options);
     if (levels.empty()) throw std::runtime_error("encoder returned no mip levels");
     std::vector<uint8_t> result;
     result.reserve(result_size);
@@ -226,15 +228,15 @@ void reset_plugin() {
 }
 
 const char* built_in_name() {
-#ifdef TEXCONV_ARM_ASTC
-    return "texconv 0.2 native + Arm astc-encoder 5.7.0";
+#ifdef RETEXCON_ARM_ASTC
+    return "ReTexCon 0.2 native + Arm astc-encoder 5.7.0";
 #else
-    return "texconv 0.2 native";
+    return "ReTexCon 0.2 native";
 #endif
 }
 
 std::vector<uint8_t> decode(const std::filesystem::path& path) {
-    tc::DDS dds(path);
+    rtc::DDS dds(path);
     const auto& level = dds.levels.front();
     const uint64_t pixel_count = uint64_t(level.w) * level.h;
     if (pixel_count > 16'777'216u) throw std::runtime_error("decoded image exceeds the bridge pixel limit");
@@ -244,13 +246,13 @@ std::vector<uint8_t> decode(const std::filesystem::path& path) {
     append_u32(result, level.w);
     append_u32(result, level.h);
     result.resize(size_t(pixel_count) * 4 + 12);
-    const auto cpu = tc::choose_cpu("auto");
-    tc::Pixel block[16];
+    const auto cpu = rtc::choose_cpu("auto");
+    rtc::Pixel block[16];
     const uint32_t blocks_x = (level.w + 3) / 4;
     const uint32_t blocks_y = (level.h + 3) / 4;
     for (uint32_t block_y = 0; block_y < blocks_y; ++block_y) {
         for (uint32_t block_x = 0; block_x < blocks_x; ++block_x) {
-            tc::decode_source_block(dds, level, block_x, block_y, block, cpu.decode_color, nullptr, false);
+            rtc::decode_source_block(dds, level, block_x, block_y, block, cpu.decode_color, nullptr, false);
             for (uint32_t y = 0; y < 4 && block_y * 4 + y < level.h; ++y) {
                 for (uint32_t x = 0; x < 4 && block_x * 4 + x < level.w; ++x) {
                     const size_t destination = 12 + (size_t(block_y * 4 + y) * level.w + block_x * 4 + x) * 4;
@@ -264,7 +266,7 @@ std::vector<uint8_t> decode(const std::filesystem::path& path) {
 }  // namespace
 
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_remixer_1dec_texture_core_NativeTexconv_nativeConvert(
+Java_com_remixer_1dec_texture_core_NativeRetexcon_nativeConvert(
     JNIEnv* env,
     jclass,
     jstring input_path,
@@ -281,7 +283,7 @@ Java_com_remixer_1dec_texture_core_NativeTexconv_nativeConvert(
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_remixer_1dec_texture_core_NativeTexconv_nativeDecode(
+Java_com_remixer_1dec_texture_core_NativeRetexcon_nativeDecode(
     JNIEnv* env,
     jclass,
     jstring input_path
@@ -296,11 +298,11 @@ Java_com_remixer_1dec_texture_core_NativeTexconv_nativeDecode(
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_remixer_1dec_texture_core_NativeTexconv_nativeHasArmAstc(
+Java_com_remixer_1dec_texture_core_NativeRetexcon_nativeHasArmAstc(
     JNIEnv*,
     jclass
 ) {
-#ifdef TEXCONV_ARM_ASTC
+#ifdef RETEXCON_ARM_ASTC
     return JNI_TRUE;
 #else
     return JNI_FALSE;
@@ -308,7 +310,7 @@ Java_com_remixer_1dec_texture_core_NativeTexconv_nativeHasArmAstc(
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_remixer_1dec_texture_core_NativeTexconv_nativeLoadPlugin(
+Java_com_remixer_1dec_texture_core_NativeRetexcon_nativeLoadPlugin(
     JNIEnv* env,
     jclass,
     jstring plugin_path
@@ -324,12 +326,12 @@ Java_com_remixer_1dec_texture_core_NativeTexconv_nativeLoadPlugin(
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_remixer_1dec_texture_core_NativeTexconv_nativeResetPlugin(JNIEnv*, jclass) {
+Java_com_remixer_1dec_texture_core_NativeRetexcon_nativeResetPlugin(JNIEnv*, jclass) {
     reset_plugin();
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_remixer_1dec_texture_core_NativeTexconv_nativeImplementationName(
+Java_com_remixer_1dec_texture_core_NativeRetexcon_nativeImplementationName(
     JNIEnv* env,
     jclass
 ) {

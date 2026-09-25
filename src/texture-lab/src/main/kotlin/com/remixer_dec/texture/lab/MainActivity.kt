@@ -21,12 +21,14 @@ import java.util.concurrent.ExecutionException
 class MainActivity : Activity() {
     private lateinit var preview: TexturePreviewView
     private lateinit var status: TextView
+    private lateinit var logView: TextView
     private lateinit var textureSpinner: Spinner
     private lateinit var targetSpinner: Spinner
     private lateinit var instancesSpinner: Spinner
     private lateinit var zoomSpinner: Spinner
     private lateinit var renderButton: Button
     private lateinit var originalButton: Button
+    private lateinit var serverButton: Button
     private lateinit var backgroundSpinner: Spinner
     private lateinit var apiHostSpinner: Spinner
     private lateinit var labApplication: TextureLabApplication
@@ -38,6 +40,10 @@ class MainActivity : Activity() {
     private var targets = emptyList<ReencodeTarget>()
     private var originalTexture: com.remixer_dec.texture.core.GpuTexture? = null
     private var outputTexture: com.remixer_dec.texture.core.GpuTexture? = null
+    private val logDateFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+    private val pluginLogListener: (List<PluginLogEntry>) -> Unit = { entries ->
+        runOnUiThread { onPluginLogChanged(entries) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,6 +53,12 @@ class MainActivity : Activity() {
             textSize = 14f
             setPadding(24, 16, 24, 16)
             text = labApplication.statusText()
+        }
+        logView = TextView(this).apply {
+            textSize = 12f
+            setPadding(24, 4, 24, 16)
+            typeface = android.graphics.Typeface.MONOSPACE
+            text = "No hot-swap events yet."
         }
         apiHostSpinner = Spinner(this).apply {
             onItemSelectedListener = SimpleItemSelectedListener {
@@ -71,10 +83,12 @@ class MainActivity : Activity() {
                 if (original == null || output == null) return@setOnTouchListener false
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        alpha = 0.55f
                         labApplication.engine.display(original, selectedInstances(), selectedZoom())
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        alpha = 1f
                         labApplication.engine.display(output, selectedInstances(), selectedZoom())
                         true
                     }
@@ -123,6 +137,18 @@ class MainActivity : Activity() {
                 status.text = "API token copied to clipboard\n\n${labApplication.statusText()}"
             }
         }
+        serverButton = Button(this).apply {
+            text = serverButtonLabel()
+            setOnClickListener {
+                val enable = !labApplication.apiServerEnabled
+                labApplication.apiServerEnabled = enable
+                if (enable) TextureLabApiService.start(this@MainActivity)
+                else TextureLabApiService.stop(this@MainActivity)
+                text = serverButtonLabel()
+                status.text = (if (enable) "API server starting…\n\n" else "API server stopped\n\n") +
+                    labApplication.statusText()
+            }
+        }
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(16, 12, 16, 8)
@@ -133,7 +159,11 @@ class MainActivity : Activity() {
             }, matchWidth())
             addView(label("API interface"), matchWidth())
             addView(apiHostSpinner, matchWidth())
-            addView(copyTokenButton, matchWidth())
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(copyTokenButton, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(serverButton, LinearLayout.LayoutParams(0, -2, 1f))
+            }, matchWidth())
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 addView(originalButton, LinearLayout.LayoutParams(0, -2, 1f))
@@ -151,7 +181,12 @@ class MainActivity : Activity() {
             addView(renderButton, matchWidth())
         }
         val statusScroll = ScrollView(this).apply {
-            addView(status, ViewGroup.LayoutParams(-1, -2))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(status, ViewGroup.LayoutParams(-1, -2))
+                addView(label("Log"), ViewGroup.LayoutParams(-1, -2))
+                addView(logView, ViewGroup.LayoutParams(-1, -2))
+            })
         }
         setContentView(
             LinearLayout(this).apply {
@@ -159,7 +194,7 @@ class MainActivity : Activity() {
                 gravity = Gravity.TOP
                 addView(controls, ViewGroup.LayoutParams(-1, -2))
                 addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
-                addView(statusScroll, LinearLayout.LayoutParams(-1, dp(150)))
+                addView(statusScroll, LinearLayout.LayoutParams(-1, dp(190)))
             },
         )
     }
@@ -169,10 +204,14 @@ class MainActivity : Activity() {
         preview.onResume()
         labApplication.engine.attachRenderer(preview)
         refreshApiHosts()
+        labApplication.addPluginLogListener(pluginLogListener)
+        renderPluginLog(labApplication.pluginLog())
+        if (::serverButton.isInitialized) serverButton.text = serverButtonLabel()
         if (sourceBytes == null) status.text = labApplication.statusText()
     }
 
     override fun onPause() {
+        labApplication.removePluginLogListener(pluginLogListener)
         super.onPause()
     }
 
@@ -289,6 +328,20 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun renderPluginLog(entries: List<PluginLogEntry>) {
+        logView.text = if (entries.isEmpty()) {
+            "No hot-swap events yet."
+        } else {
+            entries.asReversed().joinToString("\n") { "${logDateFormat.format(it.timestampMillis)}  ${it.text}" }
+        }
+    }
+
+    private fun onPluginLogChanged(entries: List<PluginLogEntry>) {
+        renderPluginLog(entries)
+        if (sourceBytes != null) refreshTargets()
+        status.text = labApplication.statusText()
+    }
+
     private fun renderSelected() {
         val bytes = sourceBytes ?: return
         val selectionIndex = textureSpinner.selectedItemPosition
@@ -339,6 +392,9 @@ class MainActivity : Activity() {
             }
         }, "texture-lab-result").start()
     }
+
+    private fun serverButtonLabel(): String =
+        if (labApplication.apiServerEnabled) "Stop server" else "Start server"
 
     private fun setBusy(message: String) {
         renderButton.isEnabled = false

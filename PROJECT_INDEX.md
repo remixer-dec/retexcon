@@ -20,10 +20,10 @@
 | `src/texture-core/src/main/kotlin/com/remixer_dec/texture/core/TextureContract.kt` | Reencoder boundary, GPU texture model, processing result, and similarity metrics. |
 | `src/texture-core/src/main/kotlin/com/remixer_dec/texture/core/DdsInspector.kt` | Bounded DDS header inspection and texture selection metadata. |
 | `src/texture-core/src/main/kotlin/com/remixer_dec/texture/core/RgbaDdsSmokeReencoder.kt` | Uncompressed-DDS adapter retained for isolated harness contract checks. |
-| `src/texture-core/src/main/kotlin/com/remixer_dec/texture/core/NativeTexconvReencoder.kt` | Production harness adapter for DDS decode and ASTC/ETC conversion. |
-| `src/texture-core/src/main/kotlin/com/remixer_dec/texture/core/NativeTexconv.kt` | Bounded JNI result parser for decoded RGBA and compressed mip chains. |
-| `src/texture-core/src/main/cpp/texture_lab_jni.cpp` | JNI bridge collecting texconv tiles and exposing reference DDS decode. |
-| `native/texconv/` | Integrated C++20 DDS-to-ASTC/ETC encoder library and its original tests/docs. |
+| `src/texture-core/src/main/kotlin/com/remixer_dec/texture/core/NativeRetexconReencoder.kt` | Production harness adapter for DDS decode and ASTC/ETC conversion. |
+| `src/texture-core/src/main/kotlin/com/remixer_dec/texture/core/NativeRetexcon.kt` | Bounded JNI result parser for decoded RGBA and compressed mip chains. |
+| `src/texture-core/src/main/cpp/texture_lab_jni.cpp` | JNI bridge collecting retexcon tiles and exposing reference DDS decode. |
+| `native/retexcon/` | Integrated C++20 DDS-to-ASTC/ETC encoder library and its original tests/docs. |
 | `build-texture-native.sh` | Builds the ARMv7 JNI library with the provisioned Android NDK. |
 | `src/texture-core/src/test/kotlin/com/remixer_dec/texture/core/TextureCoreContractCheck.kt` | Dependency-free DDS channel-order and similarity contract checks. |
 | `src/texture-lab/src/main/kotlin/com/remixer_dec/texture/lab/TextureComponents.kt` | Single integration point for the separately developed reencoder. |
@@ -34,7 +34,11 @@
 | `src/texture-lab/src/main/kotlin/com/remixer_dec/texture/lab/TextureLabServer.kt` | Authenticated loopback API for inspection, rendering, metadata, and screenshots. |
 | `src/texture-lab/src/main/kotlin/com/remixer_dec/texture/lab/TextureLabJobManager.kt` | Serial pollable render jobs with retry support. |
 | `tools/texture-lab-client.sh` | ADB-forwarded host client accepting ordinary host file paths. |
-| `native/texconv/include/texconv/texture_lab_plugin.h` | Stable C ABI for build-time `.o` reencoder plugins. |
+| `tools/astc-bench.sh` | Host perf+accuracy harness (`astc_measure`) and device A/B capture for the native ASTC encoder. |
+| `tools/hostbench/astc_measure.cpp` | Single-binary host benchmark: times `native_astc_encode_block` and scores it with astcenc's decoder; built-in synthetic corpus. |
+| `tools/hostbench/mt_bench.cpp` | ASTC-only 1/2/4/8-thread scaling bench on a DDS mip. |
+| `tools/hostbench/plugin_shim.cpp` | Hot-swap reencoder C ABI shim, used to build the device test plugin. |
+| `native/retexcon/include/retexcon/texture_lab_plugin.h` | Stable C ABI for build-time `.o` reencoder plugins. |
 | `webview/single/index.html` | Vue render-function demo with an inlined runtime-only build. |
 | `webview/vue-project/index.html` | Vite entry page for the Vue variant. |
 | `webview/vue-project/src/App.vue` | Vue demo screen with a reactive tap counter. |

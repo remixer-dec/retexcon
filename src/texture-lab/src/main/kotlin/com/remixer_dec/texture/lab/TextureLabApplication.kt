@@ -2,12 +2,15 @@ package com.remixer_dec.texture.lab
 
 import android.app.Application
 import android.net.Uri
-import com.remixer_dec.texture.core.NativeTexconvPlugin
+import com.remixer_dec.texture.core.NativeRetexconPlugin
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
 
 data class LoadedReencoderPlugin(val id: String, val name: String, val size: Int)
+
+data class PluginLogEntry(val timestampMillis: Long, val text: String)
 
 class TextureLabApplication : Application() {
     lateinit var engine: TextureLabEngine
@@ -17,6 +20,10 @@ class TextureLabApplication : Application() {
     var loadedPlugin: LoadedReencoderPlugin? = null
         private set
     private var loadedPluginFile: File? = null
+    @Volatile
+    private var pluginLogSnapshot: List<PluginLogEntry> = emptyList()
+    private val pluginLogLock = Any()
+    private val pluginLogListeners = CopyOnWriteArrayList<(List<PluginLogEntry>) -> Unit>()
     var apiFolderUri: Uri?
         get() = getSharedPreferences(PREFERENCES, MODE_PRIVATE).getString(API_FOLDER_URI, null)?.let(Uri::parse)
         private set(value) {
@@ -34,11 +41,21 @@ class TextureLabApplication : Application() {
             ?: TextureLabNetwork.interfaces().firstOrNull()?.address
             ?: "127.0.0.1"
 
+    // The API server is opt-in: it stays off until the user starts it, and the
+    // choice survives process restarts / hot reloads.
+    var apiServerEnabled: Boolean
+        get() = getSharedPreferences(PREFERENCES, MODE_PRIVATE).getBoolean(API_SERVER_ENABLED, false)
+        set(value) {
+            getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
+                .putBoolean(API_SERVER_ENABLED, value)
+                .apply()
+        }
+
     fun saveApiBindHost(host: String) {
         getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
             .putString(API_BIND_HOST, host)
             .apply()
-        TextureLabApiService.rebind(this)
+        if (apiServerEnabled) TextureLabApiService.rebind(this)
     }
 
     @Synchronized
@@ -58,37 +75,68 @@ class TextureLabApplication : Application() {
         check(temporary.renameTo(plugin)) { "could not publish plugin" }
         check(plugin.setReadOnly()) { "could not make plugin read-only" }
         val name = try {
-            NativeTexconvPlugin.load(plugin)
+            NativeRetexconPlugin.load(plugin)
         } catch (error: Exception) {
             plugin.delete()
             throw error
         }
         loadedPluginFile?.takeIf { it != plugin }?.delete()
         loadedPluginFile = plugin
-        return LoadedReencoderPlugin(id, name, bytes.size).also { loadedPlugin = it }
+        val loaded = LoadedReencoderPlugin(id, name, bytes.size)
+        loadedPlugin = loaded
+        recordPluginEvent("hot-swap load: ${loaded.name} id=${id.take(12)} size=${loaded.size} bytes")
+        return loaded
     }
 
     @Synchronized
     fun resetReencoderPlugin() {
-        NativeTexconvPlugin.reset()
+        val hadPlugin = loadedPlugin != null
+        NativeRetexconPlugin.reset()
         loadedPluginFile?.delete()
         loadedPluginFile = null
         loadedPlugin = null
+        if (hadPlugin) recordPluginEvent("hot-swap reset: built-in encoder")
+    }
+
+    fun pluginLog(): List<PluginLogEntry> = pluginLogSnapshot
+
+    fun addPluginLogListener(listener: (List<PluginLogEntry>) -> Unit) {
+        pluginLogListeners.add(listener)
+    }
+
+    fun removePluginLogListener(listener: (List<PluginLogEntry>) -> Unit) {
+        pluginLogListeners.remove(listener)
+    }
+
+    private fun recordPluginEvent(text: String) {
+        val snapshot = synchronized(pluginLogLock) {
+            (pluginLogSnapshot + PluginLogEntry(System.currentTimeMillis(), text))
+                .takeLast(MAX_PLUGIN_LOG_ENTRIES)
+                .also { pluginLogSnapshot = it }
+        }
+        pluginLogListeners.forEach { it(snapshot) }
     }
 
     override fun onCreate() {
         super.onCreate()
         engine = TextureLabEngine(this)
-        runCatching { TextureLabApiService.start(this) }
+        // Auto-restore the server after a process restart (e.g. an APK hot
+        // reload) only when the user had it running.
+        if (apiServerEnabled) runCatching { TextureLabApiService.start(this) }
     }
 
     fun statusText(): String {
         return buildString {
             append("Adapter: ${engine.implementationName}\n")
+            append("Plugin: ${loadedPlugin?.let { "${it.name} (${it.id.take(12)}…, ${it.size} bytes)" } ?: "built-in encoder"}\n")
             append("Renderer: ${if (engine.rendererAttached()) "ready" else "unavailable"}\n")
-            val apiFailure = TextureLabApiService.failure
-            if (apiFailure == null) append("API: http://$apiBindHost:${TextureLabServer.PORT} (LAN service)\n")
-            else append("API: unavailable ($apiFailure)\n")
+            if (!apiServerEnabled) {
+                append("API: stopped\n")
+            } else {
+                val apiFailure = TextureLabApiService.failure
+                if (apiFailure == null) append("API: http://$apiBindHost:${TextureLabServer.PORT} (LAN service)\n")
+                else append("API: unavailable ($apiFailure)\n")
+            }
             append("Granted API folder: ${if (apiFolderUri == null) "none" else "configured"}\n")
             append("Authentication: configured")
         }
@@ -124,6 +172,8 @@ class TextureLabApplication : Application() {
         const val PREFERENCES = "texture-lab"
         const val API_FOLDER_URI = "api-folder-uri"
         const val API_BIND_HOST = "api-bind-host"
+        const val API_SERVER_ENABLED = "api-server-enabled"
         const val MAX_PLUGIN_BYTES = 32 * 1024 * 1024
+        const val MAX_PLUGIN_LOG_ENTRIES = 80
     }
 }

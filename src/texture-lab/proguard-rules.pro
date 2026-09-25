@@ -1,3 +1,3 @@
--keep class com.remixer_dec.texture.core.NativeTexconv {
+-keep class com.remixer_dec.texture.core.NativeRetexcon {
     native <methods>;
 }
