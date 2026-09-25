@@ -21,6 +21,7 @@ long long g_prof_rank=0,g_prof_endpoints=0,g_prof_assign=0,g_prof_refine=0,g_pro
 #define PROF_C(acc) ((void)0)
 #endif
 namespace rtc {
+Pixel bc_color_to_pixel(uint16_t color,int alpha);
 namespace {
 // Tuning constants. They are overridable at compile time so a policy can be
 // swept without editing the source; the defaults are the shipped Balanced
@@ -750,6 +751,97 @@ uint32_t score_sparse_dual(const Pixel* pixels,const SparseDualMode& mode,const 
   }
   for(int channel=0;channel<4;channel++)max_error[channel]=worst[channel];
   return error;
+}
+/*
+  DUALPLANE.md source-guided seed. RGB endpoints come straight from the BC
+  colour half and the alpha endpoints and per-texel target weights straight from
+  the BC alpha half, without decoding an RGBA tile for the guidance itself. The
+  per-texel selector fields are resampled onto the sparse ASTC weight grid by a
+  coefficient-free node average (the SparseGrid rows already list the texels a
+  node influences). No PCA, no partition ranking, no generic mode enumeration,
+  no iterative assign/refine loop.
+*/
+constexpr int DUAL_MASK_MODE=DUAL_BLOCK_MODE;
+// BC2/BC3 alpha half -> per-texel alpha values plus min/max and a binary flag.
+void bc_alpha_seed(bool bc3,const Byte* block,Byte alpha[16],int& minimum,int& maximum,bool& binary){
+  if(bc3){
+    Byte palette[8];
+    const Byte a0=block[0],a1=block[1];
+    palette[0]=a0;palette[1]=a1;
+    if(a0>a1)for(int i=2;i<8;i++)palette[i]=Byte(((8-i)*int(a0)+(i-1)*int(a1))/7);
+    else{for(int i=2;i<6;i++)palette[i]=Byte(((6-i)*int(a0)+(i-1)*int(a1))/5);palette[6]=0;palette[7]=255;}
+    uint64_t bits=0;for(int k=0;k<6;k++)bits|=uint64_t(block[2+k])<<(8*k);
+    for(int i=0;i<16;i++)alpha[i]=palette[(bits>>(3*i))&7u];
+  }else{
+    for(int i=0;i<16;i++)alpha[i]=Byte((((block[i/2]>>(4*(i%2)))&15)*17));
+  }
+  minimum=255;maximum=0;
+  AlphaPresence presence;
+  for(int i=0;i<16;i++)presence.add(alpha[i]);
+  minimum=presence.minimum;maximum=presence.maximum;
+  binary=presence.distinct()<=2;
+}
+// BC colour half (four-colour BC1 form) -> RGB565 endpoints via bc_color_to_pixel
+// and a per-texel target weight 0..64 on the endpoint axis. Ordering keeps
+// sum(low.rgb) <= sum(high.rgb) so the decoder never applies blue contraction.
+void bc_color_seed(const Byte* color_half,Pixel& low,Pixel& high,int target[16],uint8_t selector[16]){
+  const uint16_t c0=u16(color_half),c1=u16(color_half+2);
+  const uint32_t bits=u32(color_half+4);
+  const Pixel first=bc_color_to_pixel(c0,255),last=bc_color_to_pixel(c1,255);
+  const bool swap=int(first.r)+first.g+first.b>int(last.r)+last.g+last.b;
+  low=swap?last:first;high=swap?first:last;
+  static const int forward[4]={0,64,21,43};
+  static const int inverse[4]={64,0,43,21};
+  for(int i=0;i<16;i++){
+    const int value=int((bits>>(2*i))&3u);
+    selector[i]=Byte(value);
+    target[i]=swap?inverse[value]:forward[value];
+  }
+}
+// Average a target weight field over the texels a node influences, then snap to
+// the mode's nearest level.
+void seed_sparse_plane(const SparseGrid& grid,int count,const int* values,
+                       const int target[16],Byte* levels){
+  for(int index=0;index<grid.nnodes;index++){
+    const int texels=grid.affected_count[index];
+    int sum=0;
+    for(int slot=0;slot<texels;slot++)sum+=target[grid.affected[index][slot]];
+    const int average=texels?(sum+texels/2)/texels:0;
+    int nearest=0;
+    for(int level=1;level<count;level++)
+      if(std::abs(average-values[level])<std::abs(average-values[nearest]))nearest=level;
+    levels[index]=Byte(nearest);
+  }
+}
+// Seed + (optionally) one bounded endpoint fit, then pack and score through the
+// decoder. Returns the packed SSE; output receives the candidate only when it is
+// finite.
+uint32_t pack_sparse_seeded(const Pixel* pixels,const SparseDualMode& mode,int component,
+                            Pixel low,Pixel high,const int target_rgb[16],const int target_alpha[16],
+                            bool fit_once,Byte* output){
+  const SparseGrid& grid=*mode.grid;
+  Byte primary[8]{},secondary[8]{};
+  seed_sparse_plane(grid,mode.count,mode.values,target_rgb,primary);
+  seed_sparse_plane(grid,mode.count,mode.values,target_alpha,secondary);
+  if(fit_once){
+    refine_sparse_endpoints(pixels,component,primary,secondary,grid,mode.values,false,low,high);
+    if(int(low.r)+low.g+low.b>int(high.r)+high.g+high.b){
+      std::swap(low,high);
+      for(int index=0;index<grid.nnodes;index++){
+        primary[index]=Byte(mode.count-1-primary[index]);
+        secondary[index]=Byte(mode.count-1-secondary[index]);
+      }
+    }
+  }
+  int max_error[4];
+  return score_sparse_dual(pixels,mode,grid,component,low,high,primary,secondary,output,max_error);
+}
+// Source-seeded 0x441 two-level dual-plane block for binary/near-binary alpha.
+void pack_dual_mask(const Pixel& low,const Pixel& high,const Byte* grid,Byte* output){
+  pack_block(low,high,false,grid,RGBA_WEIGHTS,ENDPOINTS_Q256,output);
+  output[0]=Byte(DUAL_MASK_MODE);
+  output[1]=Byte((output[1]&0xf8u)|(DUAL_MASK_MODE>>8));
+  bits(output,94,2,3u);
 }
 // Coordinate-descent / endpoint-refit rounds for the sparse dual-plane fit.
 #ifndef ASTC_SPARSE_PASSES
@@ -1625,6 +1717,106 @@ bool native_astc_transcode_bc_color_alpha(const Byte bc1[8],bool force_four,int 
   for(int texel=0;texel<16;texel++)grid[texel]=mapping[(selectors>>(2*texel))&3u];
   order_endpoints(low,high,grid,RGBA_WEIGHTS);
   pack_block(low,high,alpha<0,grid,RGBA_WEIGHTS,ENDPOINTS_Q256,astc);
+  return true;
+}
+bool native_astc_transcode_bc_dual_seed(const Byte block[16],bool bc3,const Pixel* source,
+                                        Byte output[16],BlockError* error,bool try_second){
+  Byte alpha[16];
+  int minimum=0,maximum=0;bool binary=false;
+  bc_alpha_seed(bc3,block,alpha,minimum,maximum,binary);
+  if(minimum==maximum)return false;
+  Pixel low,high;int target_rgb[16];uint8_t selector[16];
+  bc_color_seed(block+8,low,high,target_rgb,selector);
+  Byte candidate[16]{};
+  if(binary){
+    // 0x441: two weight levels per plane, QUANT_256 endpoints. Plane 1 picks the
+    // nearer alpha endpoint; plane 0 picks the nearer colour endpoint from the BC
+    // selector parity.
+    low.a=Byte(minimum);high.a=Byte(maximum);
+    Byte grid[16];
+    for(int texel=0;texel<16;texel++){
+      const bool high_alpha=std::abs(int(alpha[texel])-minimum)>std::abs(maximum-int(alpha[texel]));
+      grid[texel]=Byte((selector[texel]&1)|(high_alpha?2:0));
+    }
+    pack_dual_mask(low,high,grid,candidate);
+  }else{
+    // Smooth alpha: one high-precision sparse dual-plane mode, optionally the
+    // second when the first is not good enough. Alpha weights come from the BC
+    // alpha representation, never from decoded pixels.
+    const uint32_t range=uint32_t(maximum-minimum);
+    int target_alpha[16];
+    for(int texel=0;texel<16;texel++)
+      target_alpha[texel]=int((uint32_t(alpha[texel]-minimum)*64+range/2)/range);
+    low.a=Byte(minimum);high.a=Byte(maximum);
+    uint32_t best=UINT32_MAX;
+    Byte scratch[16];
+    const uint32_t primary=pack_sparse_seeded(source,SPARSE_DUAL_MODES[0],3,low,high,
+                                              target_rgb,target_alpha,true,scratch);
+    if(primary<best){best=primary;std::copy_n(scratch,16,candidate);}
+    if(try_second){
+      const uint32_t second=pack_sparse_seeded(source,SPARSE_DUAL_MODES[1],3,low,high,
+                                               target_rgb,target_alpha,true,scratch);
+      if(second<best){best=second;std::copy_n(scratch,16,candidate);}
+    }
+  }
+  Pixel decoded[16];
+  if(!native_astc_decode_block(candidate,4,decoded))return false;
+  uint32_t rgb=0,alpha_error=0;
+  for(int texel=0;texel<16;texel++){
+    rgb+=rgb_pixel_error(source[texel],decoded[texel]);
+    const int difference=int(source[texel].a)-decoded[texel].a;
+    alpha_error+=uint32_t(difference*difference);
+  }
+  if(error)*error={rgb,alpha_error,rgb+alpha_error};
+  std::copy_n(candidate,16,output);
+  return true;
+}
+/*
+  DUALPLANE.md milestone 2: exact binary/two-tone 0x441. When alpha is binary
+  (0/255) and the reconstructed RGB has at most two distinct colours, the dense
+  dual-plane block is an exact representation: the two RGB values become the
+  endpoint pair (ordered by RGB sum), 0/255 the component endpoints, and both
+  one-bit planes come straight from the BC selector streams. Works from the BC
+  bytes alone, so it can run before decode_source_block. Returns false when the
+  alpha half is not binary or RGB has more than two colours.
+*/
+bool native_astc_transcode_bc_binary_dual(const Byte block[16],bool bc3,Byte astc[16]){
+  Byte alpha[16];
+  int minimum=0,maximum=0;bool binary=false;
+  bc_alpha_seed(bc3,block,alpha,minimum,maximum,binary);
+  if(!binary)return false;
+  for(int texel=0;texel<16;texel++)if(alpha[texel]!=0&&alpha[texel]!=255)return false;
+  if(minimum==maximum)return false;
+  const uint16_t c0=u16(block+8),c1=u16(block+10);
+  const Pixel p0=bc_color_to_pixel(c0,255),p1=bc_color_to_pixel(c1,255);
+  Pixel palette[4]={p0,p1,{0,0,0,255},{0,0,0,255}};
+  for(int channel=0;channel<3;channel++){
+    const Byte first=reinterpret_cast<const Byte*>(&p0)[channel];
+    const Byte last=reinterpret_cast<const Byte*>(&p1)[channel];
+    reinterpret_cast<Byte*>(&palette[2])[channel]=Byte((2*int(first)+int(last))/3);
+    reinterpret_cast<Byte*>(&palette[3])[channel]=Byte((int(first)+2*int(last))/3);
+  }
+  const uint32_t selectors=u32(block+12);
+  Pixel colors[16];
+  for(int texel=0;texel<16;texel++)colors[texel]=palette[(selectors>>(2*texel))&3u];
+  Pixel first=colors[0],second{};
+  int distinct=1;
+  for(int texel=1;texel<16;texel++){
+    if(colors[texel].r==first.r&&colors[texel].g==first.g&&colors[texel].b==first.b)continue;
+    if(distinct==1){second=colors[texel];distinct=2;}
+    else if(colors[texel].r!=second.r||colors[texel].g!=second.g||colors[texel].b!=second.b)return false;
+  }
+  if(distinct==1)second=first;
+  if(int(first.r)+first.g+first.b>int(second.r)+second.g+second.b)std::swap(first,second);
+  Pixel low=first,high=second;
+  low.a=Byte(minimum);high.a=Byte(maximum);
+  Byte grid[16];
+  for(int texel=0;texel<16;texel++){
+    const bool high_rgb=colors[texel].r==high.r&&colors[texel].g==high.g&&colors[texel].b==high.b;
+    const bool high_alpha=alpha[texel]==high.a;
+    grid[texel]=Byte((high_rgb?1:0)|(high_alpha?2:0));
+  }
+  pack_dual_mask(low,high,grid,astc);
   return true;
 }
 bool native_astc_transcode_bc1_opaque(const Byte bc1[8],Byte astc[16]){

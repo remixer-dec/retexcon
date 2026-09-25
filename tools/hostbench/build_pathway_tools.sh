@@ -23,11 +23,11 @@ case "$(uname -m)" in
   aarch64|arm64|arm*|armv7l) FLAGS+=(-DRETEXCON_BUILD_NEON=1); EXTRA_SRC+=("$SRC/cpu_neon.cpp") ;;
 esac
 
-for tool in pathway_probe bc1_transcode_validate bc23_probe e6_probe e7_probe dual_alpha_probe astc_vs_dds; do
+for tool in pathway_probe bc1_transcode_validate bc23_probe e6_probe e7_probe dual_alpha_probe dual_seed_probe bc3_classify_probe binary_dual_probe astc_vs_dds; do
   echo "building $OUT/$tool"
   "$CXX_BIN" "${FLAGS[@]}" -I"$SRC" -I"$INC" -I"$ASTCENC_ROOT/Source" \
     "$ROOT/tools/hostbench/$tool.cpp" \
     "$SRC/astc_native.cpp" "$SRC/cpu.cpp" "${EXTRA_SRC[@]}" "$SRC/dds.cpp" "$SRC/astc.cpp" \
     "$ASTC_LIB" -lpthread -o "$OUT/$tool"
 done
-echo "done: $OUT/{pathway_probe,bc1_transcode_validate,bc23_probe,e6_probe,e7_probe,dual_alpha_probe,astc_vs_dds}"
+echo "done: $OUT/{pathway_probe,bc1_transcode_validate,bc23_probe,e6_probe,e7_probe,dual_alpha_probe,dual_seed_probe,bc3_classify_probe,binary_dual_probe,astc_vs_dds}"

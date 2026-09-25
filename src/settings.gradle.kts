@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "android-starter"
-include(":app", ":texture-core", ":texture-lab")
+rootProject.name = "retexcon"
+include(":texture-core", ":texture-lab")

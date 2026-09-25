@@ -194,4 +194,12 @@ AlphaClass classify_bc_alpha(SourceCodec codec,const Byte* block,Byte* constant)
   if(binary)return AlphaClass::Binary;
   return AlphaClass::Multilevel;
 }
+AlphaClass classify_pixel_alpha(const Pixel* pixels,int count){
+  AlphaPresence presence;
+  for(int i=0;i<count;i++)presence.add(pixels[i].a);
+  if(presence.minimum==255)return AlphaClass::Opaque;
+  if(presence.constant())return AlphaClass::Constant;
+  if(presence.binary())return AlphaClass::Binary;
+  return AlphaClass::Multilevel;
+}
 }

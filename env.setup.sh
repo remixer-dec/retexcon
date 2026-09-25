@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepares a fresh Ubuntu/Debian VM to build the android-starter app.
+# Prepares a fresh Ubuntu/Debian VM to build the Android app and native encoder.
 # Run as root or with sudo. Supports x86_64 and aarch64.
 set -euo pipefail
 
@@ -16,7 +16,7 @@ need_root
 
 apt-get update -qq
 apt-get install -y --no-install-recommends \
-  openjdk-${JAVA_VER}-jdk-headless unzip curl ca-certificates nodejs npm
+  openjdk-${JAVA_VER}-jdk-headless unzip curl ca-certificates
 
 case "$ARCH" in
   aarch64) export JAVA_HOME=/usr/lib/jvm/java-${JAVA_VER}-openjdk-arm64 ;;
@@ -114,6 +114,6 @@ Environment ready.
   JDK:          $(java -version 2>&1 | head -1)
   ANDROID_HOME: $ANDROID_SDK
   Gradle:       $GRADLE_VER
-Next: ./build.sh [--webview=single|vue] [--debug]
+Next: ./build.sh [--debug|--release]
 ════════════════════════════════════════════════
 EOF

@@ -26,6 +26,22 @@
 namespace rtc {
 namespace fs=std::filesystem;
 namespace {
+// Transcode fallback policy, selectable at build time:
+//   0 = no fallback     : uncovered classes always take the cheap single-grid pack.
+//   1 = indexed fallback: the compact per-block alpha index decides; any block
+//                         whose opacity value drifts takes the full encoder.
+//   2 = full fallback   : pre-dispatch behaviour. The full encoder runs only for
+//                         multilevel alpha; opaque/constant take the exact BC
+//                         transcode, binary two-tone the exact 0x441, and the
+//                         remaining cutout/binary cases the cheap pack.
+// Default is 1: the compact alpha index full-encodes any drifting-opacity
+// block, prioritising quality on binary/multilevel content.
+#ifndef RETEXCON_TRANSCODE_FULL_FALLBACK
+#define RETEXCON_TRANSCODE_FULL_FALLBACK 1
+#endif
+constexpr int TRANSCODE_FALLBACK_MODE=RETEXCON_TRANSCODE_FULL_FALLBACK;
+static_assert(TRANSCODE_FALLBACK_MODE>=0&&TRANSCODE_FALLBACK_MODE<=2,
+              "RETEXCON_TRANSCODE_FULL_FALLBACK must be 0 (none), 1 (indexed) or 2 (full)");
 struct Spec {const char* suffix;int block,bytes;bool etc2,etc1;};
 constexpr Spec formats[6]={{"astc4x4.astc",4,16,false,false},{"astc6x6.astc",6,16,false,false},
     {"astc8x8.astc",8,16,false,false},{"astc10x10.astc",10,16,false,false},
@@ -374,8 +390,9 @@ void emit_astc4x4_tile(const Level& level,Output& o,int tile_x,int tile_y,int tw
 bool transcode_astc4_only(const DDS& file,const Options& options){
   const SourceCodec c=file.codec;
   const bool compressed=c==SourceCodec::BC1||c==SourceCodec::BC2||c==SourceCodec::BC3;
+  const bool uncompressed=c==SourceCodec::RGB24||c==SourceCodec::RGBA32;
   return options.mode==ReencodeMode::Transcode && options.astc_backend==AstcBackend::Native &&
-         compressed && options.target_mask==1u;
+         (compressed||uncompressed) && options.target_mask==1u;
 }
 void transcode_compressed_tile(const DDS& file,const Level& level,Output& o,int tile_x,int tile_y,
                      int tw,int th,Scratch& scratch,const CpuDispatch& cpu,const Options& options,
@@ -383,42 +400,64 @@ void transcode_compressed_tile(const DDS& file,const Level& level,Output& o,int 
   auto now=std::chrono::steady_clock::now;
   auto a=now();
   const SourceCodec codec=file.codec;
+  const bool compressed=codec==SourceCodec::BC1||codec==SourceCodec::BC2||codec==SourceCodec::BC3;
   const uint64_t block_bytes=codec==SourceCodec::BC1?8:16;
   const int nx=int(ceildiv(uint32_t(tw),4)),ny=int(ceildiv(uint32_t(th),4));
   const uint64_t source_stride=ceildiv(level.w,4);
   for(int block_row=0;block_row<ny;block_row++)for(int block_column=0;block_column<nx;block_column++){
     const uint32_t column=uint32_t(tile_x+block_column*4),row=uint32_t(tile_y+block_row*4);
     Byte* output=scratch.encoded.data()+(block_row*nx+block_column)*16;
-    const Byte* source=file.data.data()+level.offset+
-        (uint64_t(row/4)*source_stride+column/4)*block_bytes;
     Byte candidate[16];
     bool accepted=false;
-    if(codec==SourceCodec::BC1){
-      accepted=native_astc_transcode_bc1_opaque(source,candidate);
-    }else{
-      Byte constant=255;
-      const AlphaClass alpha_class=classify_bc_alpha(codec,source,&constant);
-      if(alpha_class==AlphaClass::Opaque)
-        accepted=native_astc_transcode_bc_color_alpha(source+8,true,-1,candidate);
-      else if(alpha_class==AlphaClass::Constant)
-        accepted=native_astc_transcode_bc_color_alpha(source+8,true,int(constant),candidate);
+    const Byte* source=nullptr;
+    // Compressed sources map their BC palette straight onto an ASTC endpoint
+    // pair, so opaque/constant (and exact binary two-tone) blocks need neither a
+    // pixel decode nor the full encoder. Uncompressed sources have no such
+    // palette and fall through to the index-targeted path below.
+    if(compressed){
+      source=file.data.data()+level.offset+
+          (uint64_t(row/4)*source_stride+column/4)*block_bytes;
+      if(codec==SourceCodec::BC1){
+        accepted=native_astc_transcode_bc1_opaque(source,candidate);
+      }else{
+        Byte constant=255;
+        const AlphaClass alpha_class=classify_bc_alpha(codec,source,&constant);
+        if(alpha_class==AlphaClass::Opaque)
+          accepted=native_astc_transcode_bc_color_alpha(source+8,true,-1,candidate);
+        else if(alpha_class==AlphaClass::Constant)
+          accepted=native_astc_transcode_bc_color_alpha(source+8,true,int(constant),candidate);
+        else if(alpha_class==AlphaClass::Binary)
+          accepted=native_astc_transcode_bc_binary_dual(source,codec==SourceCodec::BC3,candidate);
+      }
     }
     if(accepted){
       std::memcpy(output,candidate,16);++scratch.direct_accept;
     }else{
       Pixel pixels[16];
       decode_source_block(file,level,column/4,row/4,pixels,cpu.decode_color,nullptr,false);
-      // Multilevel alpha needs independent per-texel alpha detail that a single
-      // shared weight grid cannot carry; the full encoder (the same choice Soft
-      // makes) is the measured winner for exactly those blocks. Binary, cutout
-      // and edge blocks keep the fixed O(1) pack. This bounds the worst
-      // Transcode artifacts while only paying the full encoder on alpha ramps.
-      bool multilevel=false;
-      if(codec!=SourceCodec::BC1){
-        Byte constant=255;
-        multilevel=classify_bc_alpha(codec,source,&constant)==AlphaClass::Multilevel;
+      // Mode 2 (default) runs the full encoder only for multilevel alpha; every
+      // other uncovered block keeps the exact/pack result. Mode 1 uses the
+      // compact per-block alpha index and full-encodes any block whose opacity
+      // value drifts. Mode 0 never runs the encoder.
+      bool full_fallback=false;
+      if(TRANSCODE_FALLBACK_MODE==2){
+        full_fallback=!compressed||(codec!=SourceCodec::BC1&&
+                      classify_bc_alpha(codec,source,nullptr)==AlphaClass::Multilevel);
+      }else if(TRANSCODE_FALLBACK_MODE==1){
+        if(compressed){
+          full_fallback=classify_pixel_alpha(pixels,16)!=AlphaClass::Constant;
+        }else{
+          // Uncompressed has no exact palette, so a cheap pack is only safe on a
+          // genuinely flat block. Flat alpha with varying RGB still needs the
+          // heavy encoder or the colour regresses.
+          const uint32_t reference=u32(reinterpret_cast<const Byte*>(pixels));
+          bool flat=true;
+          for(int texel=1;texel<16;texel++)
+            if(u32(reinterpret_cast<const Byte*>(pixels+texel))!=reference){flat=false;break;}
+          full_fallback=!flat;
+        }
       }
-      if(multilevel)
+      if(full_fallback)
         native_astc_encode_block(pixels,4,options.quality,output,options.sparse_dual);
       else
         native_astc_transcode_pixels(pixels,4,output);
@@ -445,7 +484,18 @@ void transcode_generated_tile(const DDS& file,const Level& level,Output& o,int t
       const int source_column=std::min(block_column*4+local_column,tw-1);
       pixels[local_row*4+local_column]=scratch.pixels[source_row*tw+source_column];
     }
-    native_astc_transcode_pixels(pixels,4,output);
+    // Mode 1 applies the same targeting as the supplied-mip path: only a flat
+    // (constant RGBA) generated block keeps the cheap pack; any block where the
+    // opacity value or the colour drifts takes the heavy encoder. Modes 0 and 2
+    // keep the pre-dispatch pack.
+    bool flat=true;
+    const uint32_t generated_reference=u32(reinterpret_cast<const Byte*>(pixels));
+    for(int texel=1;texel<16;texel++)
+      if(u32(reinterpret_cast<const Byte*>(pixels+texel))!=generated_reference){flat=false;break;}
+    if(TRANSCODE_FALLBACK_MODE==1&&!flat)
+      native_astc_encode_block(pixels,4,options.quality,output,options.sparse_dual);
+    else
+      native_astc_transcode_pixels(pixels,4,output);
     ++scratch.transcode_derived;
   }
   emit_astc4x4_tile(level,o,tile_x,tile_y,tw,th,scratch,options,level_index,mip_count);
@@ -497,9 +547,15 @@ void direct_compressed_tile(const DDS& file,const Level& level,Output& o,int til
           accepted=native_astc_transcode_bc_color_alpha(source+8,true,-1,candidate);
         }else if(alpha_class==AlphaClass::Constant){
           accepted=native_astc_transcode_bc_color_alpha(source+8,true,int(constant),candidate);
+        }else if(alpha_class==AlphaClass::Binary){
+          // Exact two-tone 0x441 where RGB has at most two colours. Binary with
+          // three/four RGB colours must not be forced through it (E2/E3).
+          accepted=native_astc_transcode_bc_binary_dual(source,codec==SourceCodec::BC3,candidate);
+#ifdef RETEXCON_DIAGNOSTICS
+          if(!accepted)fallback=3;
+#endif
         }
 #ifdef RETEXCON_DIAGNOSTICS
-        else if(alpha_class==AlphaClass::Binary)fallback=3;
         else fallback=4;
 #endif
       }

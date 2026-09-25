@@ -33,5 +33,10 @@ void decode_source_block(const DDS& file,const Level& level, uint32_t bx,uint32_
 // Reconstructed-alpha class of a BC2/BC3 block, derived from source bytes only.
 enum class AlphaClass : uint8_t { Opaque, Constant, Binary, Multilevel };
 AlphaClass classify_bc_alpha(SourceCodec codec,const Byte* block,Byte* constant);
+// Reconstructed-alpha class of an arbitrary decoded pixel block, built from the
+// compact AlphaPresence index instead of the 256-entry/tables. Used by
+// Transcode's local-grid fallback decision (PATHWAY.md Phase 6) so the full
+// encoder runs only where transparency actually differentiates.
+AlphaClass classify_pixel_alpha(const Pixel* pixels,int count);
 int source_footprint(SourceCodec codec);
 }

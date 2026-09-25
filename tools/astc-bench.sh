@@ -105,13 +105,14 @@ build_plugin() {
   local build_port="${TEXTURE_LAB_BUILD_PORT:-2222}"
   local build_key="${TEXTURE_LAB_BUILD_KEY:-/root/.ssh/id_dropbear}"
   local remote_dir="/tmp/astc-bench-plugin-$$"
+  local extra="${ASTC_BENCH_EXTRA_FLAGS:-}"
   mkdir -p "$WORK"; local tar="$WORK/plugin-src.tar.gz"
   tar -C "$ROOT" -czf "$tar" \
     native/retexcon/src native/retexcon/include tools/hostbench/plugin_shim.cpp
   ssh -i "$build_key" -p "$build_port" -o StrictHostKeyChecking=no "$build_host" "mkdir -p '$remote_dir'"
   scp -O -q -i "$build_key" -P "$build_port" "$tar" "$build_host:$remote_dir/src.tar.gz"
   ssh -i "$build_key" -p "$build_port" -o StrictHostKeyChecking=no "$build_host" \
-    "set -e; cd '$remote_dir'; tar -xzf src.tar.gz; toolchain=\$(find /workspace/android-ndk-r23/toolchains/llvm/prebuilt -mindepth 1 -maxdepth 1 -type d | head -n1); \"\$toolchain/bin/armv7a-linux-androideabi24-clang++\" -std=c++20 -O3 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -DRETEXCON_BUILD_NEON=1 -mfpu=neon -Inative/retexcon/include -Inative/retexcon/src tools/hostbench/plugin_shim.cpp native/retexcon/src/dds.cpp native/retexcon/src/etc.cpp native/retexcon/src/astc.cpp native/retexcon/src/astc_native.cpp native/retexcon/src/pipeline.cpp native/retexcon/src/cpu.cpp native/retexcon/src/cpu_neon.cpp -shared -static-libstdc++ -pthread -llog -ldl -fuse-ld=lld -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 -o plugin.so; rm -f src.tar.gz"
+    "set -e; cd '$remote_dir'; tar -xzf src.tar.gz; toolchain=\$(find /workspace/android-ndk-r23/toolchains/llvm/prebuilt -mindepth 1 -maxdepth 1 -type d | head -n1); \"\$toolchain/bin/armv7a-linux-androideabi24-clang++\" -std=c++20 -O3 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -DRETEXCON_BUILD_NEON=1 -mfpu=neon $extra -Inative/retexcon/include -Inative/retexcon/src tools/hostbench/plugin_shim.cpp native/retexcon/src/dds.cpp native/retexcon/src/etc.cpp native/retexcon/src/astc.cpp native/retexcon/src/astc_native.cpp native/retexcon/src/pipeline.cpp native/retexcon/src/cpu.cpp native/retexcon/src/cpu_neon.cpp -shared -static-libstdc++ -pthread -llog -ldl -fuse-ld=lld -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 -o plugin.so; rm -f src.tar.gz"
   scp -O -q -i "$build_key" -P "$build_port" "$build_host:$remote_dir/plugin.so" "$out"
   ssh -i "$build_key" -p "$build_port" -o StrictHostKeyChecking=no "$build_host" "rm -rf '$remote_dir'"
   log "plugin: $out ($(wc -c < "$out") bytes, $(sha256sum "$out" | cut -d' ' -f1))"
