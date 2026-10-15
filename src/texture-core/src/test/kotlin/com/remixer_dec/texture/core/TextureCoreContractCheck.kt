@@ -37,6 +37,29 @@ fun main() {
     check(metrics.channelMeanAbsoluteError.contentEquals(doubleArrayOf(63.75, 0.0, 0.0, 0.0)))
     check(metrics.channelMaxError.contentEquals(intArrayOf(255, 0, 0, 0)))
     check(runCatching { DdsInspector.inspect(ByteArray(128)) }.isFailure)
+
+    val bc1Payload = ByteArray(32) { (it * 7).toByte() }
+    val bc1 = legacyBcDds(7, 5, "DXT1", bc1Payload)
+    check(DdsInspector.legacyBcBaseLevel(bc1).contentEquals(bc1Payload))
+    check(runCatching { DdsInspector.legacyBcBaseLevel(bc1.copyOf(bc1.size - 1)) }.isFailure)
+}
+
+private fun legacyBcDds(width: Int, height: Int, fourCc: String, payload: ByteArray): ByteArray {
+    check(fourCc.length == 4)
+    val bytes = ByteArray(128 + payload.size)
+    bytes[0] = 'D'.code.toByte()
+    bytes[1] = 'D'.code.toByte()
+    bytes[2] = 'S'.code.toByte()
+    bytes[3] = ' '.code.toByte()
+    bytes.putInt(4, 124)
+    bytes.putInt(12, height)
+    bytes.putInt(16, width)
+    bytes.putInt(28, 1)
+    bytes.putInt(76, 32)
+    bytes.putInt(80, 0x4)
+    fourCc.forEachIndexed { index, character -> bytes[84 + index] = character.code.toByte() }
+    payload.copyInto(bytes, 128)
+    return bytes
 }
 
 private fun rgbaDds(width: Int, height: Int, pixels: IntArray): ByteArray {

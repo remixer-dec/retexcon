@@ -21,6 +21,15 @@ ARMv7 headers do not provide the encoder's ARMv8-only NEON intrinsics.
 - Pick a DDS to immediately attempt an original 2D render.
 - Convert to built-in ASTC 4×4/6×6/8×8/10×10, optional `(Arm)` ASTC, ETC2
   RGB8A1, or ETC1 RGB8.
+- For DXT1/DXT3/DXT5, try **Vulkan native BC → RGBA8 EGLImage
+  (experimental)**. This option uploads the original BC base level to Vulkan,
+  uses `vkCmdBlitImage` for hardware decompression, exports the RGBA8 result in
+  an `AHardwareBuffer`, and imports it into the current GLES2 context. It
+  requires Android 8.0+, Vulkan BC blit support,
+  `VK_ANDROID_external_memory_android_hardware_buffer`, and the Android
+  native-buffer EGL/GLES extensions. Unsupported devices return the missing
+  capability instead of silently transcoding. The experiment currently binds
+  mip 0 only.
 - When source alpha exists, `RGBA4444 (ETC1 alpha fallback)` appears because
   ETC1 itself cannot store alpha; it packs every mip as 4-bit RGBA.
 - Hold **Hold to show original** after conversion; release to return to output.

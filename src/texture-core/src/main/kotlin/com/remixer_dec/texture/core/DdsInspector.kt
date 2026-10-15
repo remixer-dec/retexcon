@@ -85,6 +85,20 @@ object DdsInspector {
         TextureSelection(index, label, info.width, info.height, info.mipCount, info.format)
     }
 
+    /** Returns mip 0 exactly as stored for the legacy BC1/2/3 DDS formats. */
+    fun legacyBcBaseLevel(bytes: ByteArray, info: DdsInfo = inspect(bytes)): ByteArray {
+        val bytesPerBlock = when (info.format) {
+            "DXT1" -> 8
+            "DXT3", "DXT5" -> 16
+            else -> throw IllegalArgumentException("DDS format ${info.format} is not legacy BC1/2/3")
+        }
+        val byteCount = ((info.width + 3L) / 4L) * ((info.height + 3L) / 4L) * bytesPerBlock
+        require(byteCount <= Int.MAX_VALUE && info.payloadOffset.toLong() + byteCount <= bytes.size) {
+            "DDS base BC level is truncated"
+        }
+        return bytes.copyOfRange(info.payloadOffset, info.payloadOffset + byteCount.toInt())
+    }
+
     private fun ByteArray.i32(offset: Int): Int {
         require(offset >= 0 && offset + 4 <= size) { "DDS header is truncated" }
         return (this[offset].toInt() and 0xff) or

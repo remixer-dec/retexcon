@@ -1,5 +1,6 @@
 #include "dds.hpp"
 #include "astc.hpp"
+#include "png.hpp"
 #include <cstring>
 #include <fstream>
 #include <system_error>
@@ -50,16 +51,30 @@ static uint64_t size_for(uint32_t w,uint32_t h,SourceCodec codec,uint32_t pitch)
   return mul64(mul64(ceildiv(w,fp),ceildiv(h,fp),"block count"),b,"block bytes");
 }
 int source_footprint(SourceCodec c){switch(c){case SourceCodec::ASTC6:return 6;case SourceCodec::ASTC8:return 8;case SourceCodec::ASTC10:return 10; default:return 4;}}
-DDS::DDS(const std::filesystem::path& path,int astc_override):data(path){
+DDS::DDS(const std::filesystem::path& path,int astc_override):data(path){parse(astc_override);}
+DDS::DDS(const Byte* bytes,size_t size,int astc_override):data(bytes,size){parse(astc_override);}
+void DDS::parse(int astc_override){
   const Byte* p=data.data();const uint64_t n=data.size();
-  if(n<128 || std::memcmp(p,"DDS ",4)!=0)throw Error("DDS magic/header: need at least 128 bytes and 'DDS '");
+  if(is_png(p,size_t(n))){
+    if(astc_override)throw Error("--input-codec ASTC override requires DDS input");
+    PngImage image=decode_png(p,size_t(n));
+    codec=SourceCodec::RGBA32;rbyte=0;gbyte=1;bbyte=2;abyte=3;
+    levels.push_back({image.width,image.height,image.width*4u,0,image.rgba.size()});
+    decoded=std::move(image.rgba);
+    return;
+  }
+  if(n>=2&&p[0]=='B'&&p[1]=='M')throw Error("BMP input is unsupported");
+  if(n>=3&&p[0]==0xff&&p[1]==0xd8&&p[2]==0xff)throw Error("JPEG input is unsupported");
+  if(n<128 || std::memcmp(p,"DDS ",4)!=0)throw Error("input magic is neither DDS nor a supported PNG image");
   if(u32(p+4)!=124||u32(p+76)!=32)throw Error("DDS header size at offset 4 or pixel format size at offset 76");
   uint32_t flags=u32(p+8),h=u32(p+12),w=u32(p+16),pitchTop=u32(p+20);
   uint32_t depth=u32(p+24),mips=u32(p+28),pf=u32(p+80),fourcc=u32(p+84),bits=u32(p+88);
   uint32_t caps=u32(p+108),caps2=u32(p+112);
   if((flags & 0x1007u)!=0x1007u || !(caps&0x1000u)) throw Error("DDS missing mandatory flags or DDSCAPS_TEXTURE at offset 8/108");
   if(!w||!h||w>0xffffff||h>0xffffff)throw Error("DDS width/height outside ASTC 24-bit range at offset 12/16");
-  if(depth>1 || (flags&0x800000u) || (caps2 & (0x200u|0x200000u|0xfc00u)))throw Error("DDS cubemap/volume unsupported at offset 24/112");
+  // A "volume" one slice deep is a 2D texture: some exporters set DDSD_DEPTH and
+  // DDSCAPS2_VOLUME with depth 1 (Gekokujo's face maps), and D3D/the game load those as 2D.
+  if(depth>1 || (caps2 & (0x200u|0xfc00u)))throw Error("DDS cubemap/volume unsupported at offset 24/112");
   if((pf&4u)!=0){
     if(fourcc==0x30315844u)throw Error("DDS DX10 header/arrays not supported; payload begins at 148");
     if(fourcc==0x31545844u)codec=SourceCodec::BC1;
@@ -81,8 +96,10 @@ DDS::DDS(const std::filesystem::path& path,int astc_override):data(path){
       case 8:codec=SourceCodec::ASTC8;break;case 10:codec=SourceCodec::ASTC10;break;
       default:throw Error("unsupported source ASTC footprint");}
   }
-  uint32_t count=(flags&0x20000u)?mips:1;
-  if(count==0 || count>32)throw Error("DDS invalid mip count at offset 28");
+  // Legacy exporters sometimes set DDSD_MIPMAPCOUNT but leave the count zero.
+  // Like DirectXTex, treat that as one base level; payload validation still applies.
+  uint32_t count=(flags&0x20000u)&&mips?mips:1;
+  if(count>32)throw Error("DDS invalid mip count at offset 28");
   uint32_t maxLevels=1;for(uint32_t v=std::max(w,h);v>1;v/=2)++maxLevels;
   if(count>maxLevels)throw Error("DDS mip count exceeds full mip chain");
   // DDS files in the wild use both D3D DWORD-aligned and tightly packed
@@ -136,14 +153,14 @@ void decode_source_block(const DDS& file,const Level& l,uint32_t bx,uint32_t by,
     int bytes=codec==SourceCodec::RGB24?3:4;
     for(uint32_t y=0;y<4;y++)for(uint32_t x=0;x<4;x++){
       uint32_t sx=std::min(bx*4+x,l.w-1),sy=std::min(by*4+y,l.h-1);
-      const Byte* p=file.data.data()+l.offset+uint64_t(sy)*l.pitch+uint64_t(bytes)*sx;
+      const Byte* p=file.source_data()+l.offset+uint64_t(sy)*l.pitch+uint64_t(bytes)*sx;
       dst[y*4+x]={p[file.rbyte],p[file.gbyte],p[file.bbyte],
                   file.abyte<0?Byte(255):p[file.abyte]};
     }
     return;
   }
   int fp=source_footprint(codec);
-  const Byte* ptr=file.data.data()+l.offset+(uint64_t(by)*ceildiv(l.w,fp)+bx)*((codec==SourceCodec::BC1)?8:16);
+  const Byte* ptr=file.source_data()+l.offset+(uint64_t(by)*ceildiv(l.w,fp)+bx)*((codec==SourceCodec::BC1)?8:16);
   if(codec==SourceCodec::BC1){color(ptr,dst,false);return;}
   if(codec==SourceCodec::BC2){
     color(ptr+8,dst,true);for(int i=0;i<16;i++)dst[i].a=Byte(((ptr[i/2]>>(4*(i%2)))&15)*17);return;

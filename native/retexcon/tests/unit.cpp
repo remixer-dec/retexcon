@@ -3,14 +3,65 @@
 #include "astc.hpp"
 #include "astc_native.hpp"
 #include "cpu.hpp"
+#include "png.hpp"
 #include <array>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <vector>
+#include <zlib.h>
 using namespace rtc;
 #define CHECK(x) do{if(!(x)){std::cerr<<"check failed at "<<__LINE__<<": "<<#x<<"\n";return 1;}}while(0)
+static void append_be32(std::vector<Byte>& out,uint32_t value){
+  out.push_back(Byte(value>>24));out.push_back(Byte(value>>16));out.push_back(Byte(value>>8));out.push_back(Byte(value));
+}
+static void png_chunk(std::vector<Byte>& out,const char type[5],const std::vector<Byte>& data){
+  append_be32(out,uint32_t(data.size()));const size_t start=out.size();
+  out.insert(out.end(),type,type+4);out.insert(out.end(),data.begin(),data.end());
+  uLong crc=crc32(0L,Z_NULL,0);crc=crc32(crc,out.data()+start,uInt(4+data.size()));append_be32(out,uint32_t(crc));
+}
+static std::vector<Byte> make_png(){
+  std::vector<Byte> png{137,80,78,71,13,10,26,10},ihdr;
+  append_be32(ihdr,2);append_be32(ihdr,1);ihdr.insert(ihdr.end(),{8,6,0,0,0});png_chunk(png,"IHDR",ihdr);
+  const std::vector<Byte> raw{0,255,0,0,255,0,255,0,64};
+  std::vector<Byte> compressed(compressBound(uLong(raw.size())));uLongf size=compressed.size();
+  if(compress2(compressed.data(),&size,raw.data(),uLong(raw.size()),Z_BEST_SPEED)!=Z_OK)std::abort();
+  compressed.resize(size);png_chunk(png,"IDAT",compressed);png_chunk(png,"IEND",{});return png;
+}
 int main(){
+  {
+    // NVIDIA-style single-level DXT5: mip-count flag set, count zero, NVT3 marker.
+    std::vector<Byte> dds(128+16,0);
+    std::memcpy(dds.data(),"DDS ",4);
+    auto word=[&](size_t offset,uint32_t value){
+      for(int i=0;i<4;i++)dds[offset+i]=Byte(value>>(8*i));
+    };
+    word(4,124);word(8,0xa1007);word(12,4);word(16,4);word(20,16);
+    word(68,0x3354564e);word(76,32);word(80,4);word(84,0x35545844);word(108,0x1000);
+    dds[128]=255;dds[137]=0xf8; // opaque red BC3 block
+    DDS image(dds.data(),dds.size());
+    CHECK(image.codec==SourceCodec::BC3&&image.levels.size()==1);
+    Pixel pixels[16];decode_source_block(image,image.levels[0],0,0,pixels,decode_bc_color_scalar,nullptr,false);
+    for(const auto& pixel:pixels)CHECK(pixel.r==255&&pixel.g==0&&pixel.b==0&&pixel.a==255);
+    word(28,2);bool rejected=false;
+    try{DDS truncated(dds.data(),dds.size());}catch(const Error&){rejected=true;}
+    CHECK(rejected); // a genuinely declared missing mip still fails
+    word(28,0);dds.pop_back();rejected=false;
+    try{DDS truncated(dds.data(),dds.size());}catch(const Error&){rejected=true;}
+    CHECK(rejected); // zero-count compatibility never permits a short base level
+  }
+  {
+    const auto png=make_png();CHECK(is_png(png.data(),png.size()));
+    DDS image(png.data(),png.size());CHECK(image.codec==SourceCodec::RGBA32);
+    CHECK(image.levels.size()==1&&image.levels[0].w==2&&image.levels[0].h==1);
+    const Byte* pixels=image.source_data();
+    CHECK(pixels[0]==255&&pixels[1]==0&&pixels[2]==0&&pixels[3]==255);
+    CHECK(pixels[4]==0&&pixels[5]==255&&pixels[6]==0&&pixels[7]==64);
+    auto corrupt=png;corrupt.back()^=1;bool rejected=false;
+    try{decode_png(corrupt.data(),corrupt.size());}catch(const Error&){rejected=true;}
+    CHECK(rejected);
+  }
   {
     // BC1: red, green in four-color mode, transparent selector in three-color mode.
     Byte b[8]={0x00,0xf8,0xe0,0x07,0xe4,0xe4,0xe4,0xe4};
@@ -34,6 +85,38 @@ int main(){
     CHECK(p[0].a==0 && p[15].a==0 && p[1].a==255);
   }
   std::mt19937 rng(12345);
+  {
+    // Khronos C.10 example: base 103, table 13, multiplier 2. Selectors
+    // 0..7 twice, in column order; this catches packing/transposition errors.
+    const Byte block[16]={103,0x2d,0x05,0x39,0x77,0x05,0x39,0x77,
+                          0xff,0xff,0xff,0,0,0,0,0};
+    const int expected[8]={101,99,97,83,103,105,107,121};
+    Pixel decoded[16];decode_etc2rgba(block,decoded);
+    for(int x=0;x<4;x++)for(int y=0;y<4;y++){
+      CHECK(decoded[y*4+x].a==expected[(x*4+y)%8]);
+      CHECK(decoded[y*4+x].r==255);
+    }
+    // Hidden font RGB must survive fully transparent and antialiased blocks.
+    for(int alpha:{0,1,128,255}){
+      Pixel source[16];for(auto& p:source)p={255,255,255,Byte(alpha)};
+      Byte encoded[16];encode_etc2rgba(source,Quality::Fast,encoded);
+      CHECK((encoded[1]>>4)>0); // ES forbids encoding a zero multiplier
+      decode_etc2rgba(encoded,decoded);
+      for(const auto& p:decoded)CHECK(p.r==255&&p.g==255&&p.b==255&&p.a==alpha);
+    }
+    // Alpha is also a normal-vector component: retain a smooth, spatially
+    // asymmetric ramp rather than thresholding it to zero/one.
+    for(Quality quality:{Quality::Fast,Quality::Balanced,Quality::Best}){
+      Pixel source[16];for(int i=0;i<16;i++)source[i]={255,128,255,Byte(i*17)};
+      Byte encoded[16];encode_etc2rgba(source,quality,encoded);decode_etc2rgba(encoded,decoded);
+      int error=0,smooth=0;
+      for(int i=0;i<16;i++){
+        error+=std::abs(int(decoded[i].a)-source[i].a);
+        smooth+=decoded[i].a>0&&decoded[i].a<255;
+      }
+      CHECK(error<=16*10&&smooth>=12);
+    }
+  }
   {
     auto auto_cpu=choose_cpu("auto");
     auto scalar=choose_cpu("scalar");

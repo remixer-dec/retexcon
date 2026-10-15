@@ -1,6 +1,6 @@
 # ReTexCon v0.2 — Android/Linux DDS → ASTC and ETC
 
-An embeddable **C++20 static library**, plus a CLI, for producing GPU-compressed texture mip chains. The default native build has **no third-party runtime or codec dependency**. Linux and Android are the supported platforms; there is no Windows or macOS support target.
+An embeddable **C++20 static library**, plus a CLI, for producing GPU-compressed texture mip chains. Linux and Android are the supported platforms; there is no Windows or macOS support target.
 
 This is a **testable experimental encoder**, not yet GPU-qualified for production. In particular, the new native ASTC encoder uses a small legal-looking ASTC mode subset but has **not been accepted by an independent hardware ASTC decoder** in this release. Use the optional pinned Arm backend for production-oriented ASTC bitstreams and arbitrary legacy ASTC input.
 
@@ -53,6 +53,8 @@ By default, **all existing DDS mip levels are preserved and a complete chain dow
 
 Each level produces four native `.astc` files (4×4, 6×6, 8×8, 10×10), named `texture.m00.astc4x4.astc`, `texture.m01.astc4x4.astc`, etc. if there are multiple levels. ETC1 RGB8 and ETC2 RGB8A1 each produce **one unified KTX 1.0 file** with all mips in level-0-to-smallest order: `texture.etc1.ktx`, `texture.etc2a1.ktx`. For a 1×1 source without additional mips, ASTC filenames omit `.m00`. The streaming library path skips writing containers altogether.
 
+Full-alpha ETC2 is available with `--targets etc2rgba` or `Format::ETC2_RGBA8` in the library. It emits `texture.etc2rgba.ktx` (`GL_COMPRESSED_RGBA8_ETC2_EAC`, 16 bytes per 4×4 block), preserving smooth alpha and RGB beneath zero alpha. RGB uses the existing ETC1 individual/differential fitter and alpha uses a bounded EAC search. The default mask retains the historical six outputs; `--targets all` includes the new format. An application can select RGB8A1 for opaque/binary cutouts and RGBA8 for textures whose alpha or hidden RGB carries additional data.
+
 Supported DDS: BC1/DXT1, BC2/DXT3, BC3/DXT5; byte-masked uncompressed RGB24, RGBX32 and RGBA32 (RGB/BGR channel orders). For 24-bit files without `DDSD_PITCH`, the reader accepts standard DWORD row alignment and tightly packed rows, preferring an exact payload match when unambiguous. Only one regular 2D surface is supported. `DX10`, cubemaps, arrays and HDR are rejected. Existing byte channels are treated as straight *linear* RGBA; the converter does not infer sRGB, gamma-transform or premultiply alpha.
 
 ```sh
@@ -102,7 +104,7 @@ Check the relevant device extensions/API version before selecting ASTC, ETC1 or 
 - A direct **opaque four-color BC1 → native ASTC 4×4** repack path maps source RGB565 endpoints and selectors to native endpoints/weights without fitting that block again. Transparent BC1 and other source/target pairs still use the bounded decoded tile; there is no full-image RGBA buffer or general zero-decode transcoder.
 - ETC endpoint proposals use 3D covariance/PCA and a fixed-size search; ETC1 and ETC2 operate over the same block during the tile pass. **ETC2 punchthrough uses the existing correct Khronos modifier table** (`0, ±8`, `0, ±17`, …), with selector 2 transparent, and thresholds source alpha at 128. Proposed replacement `{3,9,16,...}` is *not* the RGB8A1 differential modifier table.
 - The BC decoder chooses SSSE3 on compatible x86 or NEON on compatible ARM, with scalar fallback. SSSE3 interpolates BC palettes using parallel 16-bit arithmetic and uses an index-shuffle LUT. NEON uses a table lookup for selectors, but scalar RGB565 palette construction remains; complete NEON vectorization still needs ARM profiling.
-- Each worker reuses ~57.6 KiB of source pixels, at most 14.4 KiB of compressed output, two 240-byte ETC row buffers and ~450 KiB of mip accumulation only; other stack/runtime allocations and optional Arm contexts are additional. Generated mip work is CPU-expensive but memory-bounded. `--memory-mib` is a worker-selection estimate, **not an RSS limit**.
+- Each worker reuses ~57.6 KiB of source pixels, at most 14.4 KiB of compressed output, two 240-byte ETC row buffers, one 480-byte full-alpha ETC2 row buffer and ~450 KiB of mip accumulation only; other stack/runtime allocations and optional Arm contexts are additional. Generated mip work is CPU-expensive but memory-bounded. `--memory-mib` is a worker-selection estimate, **not an RSS limit**.
 - Input is mapped read-only. On Linux/Android, `posix_fallocate` allocates staged output space where supported, followed by checked disjoint `pwrite`, `fsync` and rename. Unsupported filesystems use a checked `ftruncate` fallback. Multi-file rename is not a single atomic transaction.
 
 ## Verification and remaining limitations

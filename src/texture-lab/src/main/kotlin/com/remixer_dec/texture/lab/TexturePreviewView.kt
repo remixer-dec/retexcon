@@ -7,6 +7,7 @@ import android.opengl.GLSurfaceView
 import android.os.Debug
 import android.os.SystemClock
 import com.remixer_dec.texture.core.GpuTexture
+import com.remixer_dec.texture.core.VulkanTextureInterop
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -88,6 +89,7 @@ class TexturePreviewView(context: Context) : GLSurfaceView(context), TextureOutp
         private var activeTexture: GpuTexture? = null
         private var activeInstances = 1
         private var activeZoom = 1f
+        private var activeUploadPath = "not uploaded"
         @Volatile
         var background = PreviewBackground.BLACK
         private var surfaceWidth = 1
@@ -169,7 +171,11 @@ class TexturePreviewView(context: Context) : GLSurfaceView(context), TextureOutp
                     GLES30.glFinish()
                     val drawMs = (System.nanoTime() - drawStarted) / 1_000_000L
                     val afterDraw = sampledMemory()
-                    val payloadBytes = request.texture.levels.sumOf { it.bytes.size.toLong() }
+                    val payloadBytes = if (request.texture.format.vulkanSourceFormat != 0) {
+                        request.texture.width.toLong() * request.texture.height * 4L
+                    } else {
+                        request.texture.levels.sumOf { it.bytes.size.toLong() }
+                    }
                     val pngStarted = System.nanoTime()
                     val scenePng = encodePng(sceneCapture.width, sceneCapture.height, sceneCapture.rgba)
                     val pngMs = (System.nanoTime() - pngStarted) / 1_000_000L
@@ -192,6 +198,7 @@ class TexturePreviewView(context: Context) : GLSurfaceView(context), TextureOutp
                                 "comparison_dimensions" to "${comparisonCapture.width}x${comparisonCapture.height}",
                                 "format" to request.texture.format.name,
                                 "format_supported" to formatSupportedLabel(request.texture),
+                                "upload_path" to activeUploadPath,
                             ),
                             RenderMemoryStats(
                                 instances = request.instances,
@@ -242,6 +249,19 @@ class TexturePreviewView(context: Context) : GLSurfaceView(context), TextureOutp
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
             clearGlErrors()
+            if (texture.format.vulkanSourceFormat != 0) {
+                val level = texture.levels.single()
+                activeUploadPath = VulkanTextureInterop.uploadBcToCurrentGl(
+                    gpuTexture,
+                    texture.format.vulkanSourceFormat,
+                    level.width,
+                    level.height,
+                    level.bytes,
+                )
+                checkGl("bind Vulkan AHardwareBuffer EGLImage")
+                activeTexture = texture
+                return
+            }
             for (level in texture.levels) {
                 val payload = ByteBuffer.allocateDirect(level.bytes.size).put(level.bytes).apply { position(0) }
                 if (texture.format.compressed) {
@@ -269,6 +289,11 @@ class TexturePreviewView(context: Context) : GLSurfaceView(context), TextureOutp
                     )
                 }
                 checkGl("upload mip ${level.level}")
+            }
+            activeUploadPath = if (texture.format.compressed) {
+                "GLES glCompressedTexImage2D"
+            } else {
+                "GLES glTexImage2D"
             }
             activeTexture = texture
         }
@@ -382,6 +407,7 @@ class TexturePreviewView(context: Context) : GLSurfaceView(context), TextureOutp
         }
 
         private fun formatSupportedLabel(texture: GpuTexture): String {
+            if (texture.format.vulkanSourceFormat != 0) return "Vulkan BC blit + RGBA8 EGLImage"
             if (!texture.format.compressed) return "core"
             val name = texture.format.name.uppercase()
             return when {

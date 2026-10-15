@@ -341,6 +341,11 @@ class TextureLabServer(
                     "container" to jsonString(output.container),
                     "format" to jsonString(output.texture.format.name),
                     "gl_internal_format" to jsonString("0x${output.texture.format.glInternalFormat.toString(16)}"),
+                    "vulkan_source_format" to if (output.texture.format.vulkanSourceFormat == 0) {
+                        "null"
+                    } else {
+                        output.texture.format.vulkanSourceFormat.toString()
+                    },
                     "compressed" to output.texture.format.compressed.toString(),
                     "block_width" to output.texture.format.blockWidth.toString(),
                     "block_height" to output.texture.format.blockHeight.toString(),

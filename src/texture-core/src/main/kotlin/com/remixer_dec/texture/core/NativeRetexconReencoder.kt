@@ -18,6 +18,7 @@ class NativeRetexconReencoder(context: Context) : TextureReencoder {
     override fun targets(ddsBytes: ByteArray, selection: TextureSelection): List<ReencodeTarget> {
         require(selection.index == 0) { "retexcon supports one ordinary 2D DDS surface" }
         val targets = TARGETS.toMutableList()
+        VULKAN_BC_TARGETS[selection.sourceFormat]?.let(targets::add)
         if (NativeRetexcon.hasArmAstc) targets += ARM_TARGETS
         if (decodeSource(ddsBytes, selection).pixels.hasAlpha()) targets += RGBA4444_TARGET
         return targets.map { ReencodeTarget(it.id, it.label, it.modes, it.threads) }
@@ -60,6 +61,27 @@ class NativeRetexconReencoder(context: Context) : TextureReencoder {
         options: ReencodeOptions,
     ): ReencodedTexture {
         require(selection.index == 0) { "retexcon supports one ordinary 2D DDS surface" }
+        VULKAN_BC_TARGETS[selection.sourceFormat]?.takeIf { it.id == target.id }?.let { vulkanTarget ->
+            val info = DdsInspector.inspect(ddsBytes)
+            val baseLevel = DdsInspector.legacyBcBaseLevel(ddsBytes, info)
+            val level = GpuMipLevel(
+                level = 0,
+                width = info.width,
+                height = info.height,
+                bytes = baseLevel,
+            )
+            return ReencodedTexture(
+                texture = GpuTexture(vulkanTarget.format, listOf(level)),
+                container = "original DDS BC base level",
+                encodedBytes = baseLevel.size.toLong(),
+                attributes = mapOf(
+                    "encoder" to "none",
+                    "upload_path" to "Vulkan BC blit -> RGBA8 AHardwareBuffer -> EGLImage",
+                    "generated_missing_mips" to "false",
+                    "mip_policy" to "experimental base level only",
+                ),
+            )
+        }
         if (target.id == RGBA4444_TARGET.id) {
             val decoded = decodeSource(ddsBytes, selection)
             require(decoded.pixels.hasAlpha()) { "RGBA4444 fallback is only exposed for textures with alpha" }
@@ -221,6 +243,29 @@ class NativeRetexconReencoder(context: Context) : TextureReencoder {
         val THREADS = listOf(0, 1, 2, 4, 8)
         val ASTC4_MODES = listOf("raw", "guided", "transcode")
         val SUPPORTED_SOURCE_FORMATS = setOf("DXT1", "DXT3", "DXT5", "RGB24", "RGB32")
+        val VULKAN_BC_TARGETS = mapOf(
+            "DXT1" to Target(
+                "vulkan-bc-eglimage",
+                "Vulkan native BC1 -> RGBA8 EGLImage (experimental)",
+                -1,
+                GpuFormat("BC1 via Vulkan/EGLImage", 0x1908, true, 4, 4, vulkanSourceFormat = 133),
+                "vulkan-interop",
+            ),
+            "DXT3" to Target(
+                "vulkan-bc-eglimage",
+                "Vulkan native BC2 -> RGBA8 EGLImage (experimental)",
+                -1,
+                GpuFormat("BC2 via Vulkan/EGLImage", 0x1908, true, 4, 4, vulkanSourceFormat = 135),
+                "vulkan-interop",
+            ),
+            "DXT5" to Target(
+                "vulkan-bc-eglimage",
+                "Vulkan native BC3 -> RGBA8 EGLImage (experimental)",
+                -1,
+                GpuFormat("BC3 via Vulkan/EGLImage", 0x1908, true, 4, 4, vulkanSourceFormat = 137),
+                "vulkan-interop",
+            ),
+        )
         val TARGETS = listOf(
             Target("astc-4x4", "ASTC 4×4", 0, GpuFormat("ASTC 4×4 RGBA", 0x93B0, true, 4, 4), modes = ASTC4_MODES),
             Target("astc-6x6", "ASTC 6×6", 1, GpuFormat("ASTC 6×6 RGBA", 0x93B4, true, 6, 6)),

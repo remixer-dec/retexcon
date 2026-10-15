@@ -43,9 +43,10 @@ constexpr int TRANSCODE_FALLBACK_MODE=RETEXCON_TRANSCODE_FULL_FALLBACK;
 static_assert(TRANSCODE_FALLBACK_MODE>=0&&TRANSCODE_FALLBACK_MODE<=2,
               "RETEXCON_TRANSCODE_FULL_FALLBACK must be 0 (none), 1 (indexed) or 2 (full)");
 struct Spec {const char* suffix;int block,bytes;bool etc2,etc1;};
-constexpr Spec formats[6]={{"astc4x4.astc",4,16,false,false},{"astc6x6.astc",6,16,false,false},
+constexpr unsigned format_count=7;
+constexpr Spec formats[format_count]={{"astc4x4.astc",4,16,false,false},{"astc6x6.astc",6,16,false,false},
     {"astc8x8.astc",8,16,false,false},{"astc10x10.astc",10,16,false,false},
-    {"etc2a1.ktx",4,8,true,false},{"etc1.ktx",4,8,false,true}};
+    {"etc2a1.ktx",4,8,true,false},{"etc1.ktx",4,8,false,true},{"etc2rgba.ktx",4,16,true,false}};
 void write_exact(int fd,const Byte* buf,size_t n,uint64_t offset,const std::string& name){
   if(offset>INT64_MAX || n>uint64_t(INT64_MAX)-offset)throw Error(name+": positional write offset overflow");
   size_t done=0;
@@ -79,7 +80,7 @@ std::vector<Byte> header(const Spec& f,uint32_t w,uint32_t h,unsigned count){
   const Byte magic[12]={0xab,'K','T','X',' ','1','1',0xbb,13,10,26,10};
   std::memcpy(out.data(),magic,12);
   put32(out.data()+12,0x04030201);put32(out.data()+16,0);put32(out.data()+20,1);
-  put32(out.data()+24,0);put32(out.data()+28,f.etc1?0x8d64:0x9276);
+  put32(out.data()+24,0);put32(out.data()+28,f.etc1?0x8d64:(f.bytes==16?0x9278:0x9276));
   put32(out.data()+32,f.etc1?0x1907:0x1908);put32(out.data()+36,w);put32(out.data()+40,h);
   put32(out.data()+44,0);put32(out.data()+48,0);put32(out.data()+52,1);put32(out.data()+56,count);
   put32(out.data()+60,28);
@@ -119,6 +120,7 @@ struct Scratch {
   alignas(64) std::array<Pixel,10*10> src{};
   alignas(64) std::array<Byte,14400> encoded{};
   alignas(64) std::array<Byte,240> row_a{},row_b{};
+  alignas(64) std::array<Byte,480> row_rgba{};
   // Bounded 64-bit color sums for generated mipmaps; never an image-wide RGBA buffer.
   alignas(64) std::array<std::array<uint64_t,4>,TILE*TILE> mip_sums{};
   uint64_t decode_ns=0,astc_ns=0,etc_ns=0;
@@ -153,7 +155,7 @@ void decode_tile(const DDS& file,const Level& level,int tile_x,int tile_y,int tw
   if(file.codec==SourceCodec::RGB24||file.codec==SourceCodec::RGBA32){
     const int pixel_bytes=file.codec==SourceCodec::RGB24?3:4;
     for(int row=0;row<th;row++){
-      const Byte* source=file.data.data()+level.offset+uint64_t(tile_y+row)*level.pitch+uint64_t(tile_x)*pixel_bytes;
+      const Byte* source=file.source_data()+level.offset+uint64_t(tile_y+row)*level.pitch+uint64_t(tile_x)*pixel_bytes;
       Pixel* destination=s.pixels.data()+row*tw;
       if(pixel_bytes==4&&file.rbyte==0&&file.gbyte==1&&file.bbyte==2&&file.abyte==3){
         std::memcpy(destination,source,size_t(tw)*sizeof(Pixel));
@@ -174,7 +176,7 @@ void decode_tile(const DDS& file,const Level& level,int tile_x,int tile_y,int tw
     uint64_t image_blocks_x=ceildiv(level.w,fp);
     for(int by=0;by<ny;by++){
       uint64_t source=(uint64_t((tile_y/fp)+by)*image_blocks_x+uint32_t(tile_x/fp))*16;
-      std::memcpy(s.encoded.data()+by*nx*16,file.data.data()+level.offset+source,size_t(nx)*16);
+      std::memcpy(s.encoded.data()+by*nx*16,file.source_data()+level.offset+source,size_t(nx)*16);
     }
     astc_decode_tile(codec,s.encoded.data(),padded_w,padded_h,fp,s.pixels.data());
     if(flip)for(int by=0;by<ny;by++)for(int bx=0;bx<nx;bx++)
@@ -240,7 +242,7 @@ void decode_generated_tile(const DDS& file,const Level& source,const Level& targ
                                    Byte((sum[2]+n/2)/n),Byte((sum[3]+n/2)/n)};
   }
 }
-void write_tile(const DDS& file,const Level& level,const std::array<Output*,6>& outs,int tile_x,int tile_y,
+void write_tile(const DDS& file,const Level& level,const std::array<Output*,format_count>& outs,int tile_x,int tile_y,
                 int tw,int th,Scratch& scratch,AstcWorker& codec,const Options& options,unsigned level_index,unsigned mip_count){
   auto now=std::chrono::steady_clock::now;
   for(int j=0;j<4;j++){
@@ -253,7 +255,7 @@ void write_tile(const DDS& file,const Level& level,const std::array<Output*,6>& 
       for(int block_row=0;block_row<ny;block_row++)for(int block_column=0;block_column<nx;block_column++){
         const uint32_t column=uint32_t(tile_x+block_column*4),row=uint32_t(tile_y+block_row*4);
         Byte* output=scratch.encoded.data()+(block_row*nx+block_column)*16;
-        const Byte* source=file.data.data()+level.offset+(uint64_t(row/4)*source_stride+column/4)*8;
+        const Byte* source=file.source_data()+level.offset+(uint64_t(row/4)*source_stride+column/4)*8;
         if(column+4<=level.w&&row+4<=level.h&&native_astc_transcode_bc1_opaque(source,output))continue;
         Pixel pixels[16];
         for(int local_row=0;local_row<4;local_row++)for(int local_column=0;local_column<4;local_column++){
@@ -280,11 +282,11 @@ void write_tile(const DDS& file,const Level& level,const std::array<Output*,6>& 
       if(o.fd>=0)write_exact(o.fd,scratch.encoded.data()+row*nx*16,size_t(nx)*16,off,o.temp.string());
     }
   }
-  if(!outs[4]&&!outs[5])return;
+  if(!outs[4]&&!outs[5]&&!outs[6])return;
   auto a=now();
   int nx=int(ceildiv(uint32_t(tw),4)),ny=int(ceildiv(uint32_t(th),4));
   uint64_t stride=ceildiv(level.w,4);
-  auto* e2=outs[4];auto* e1=outs[5];
+  auto* e2=outs[4];auto* e1=outs[5];auto* rgba=outs[6];
   for(int row=0;row<ny;row++){
     for(int bx=0;bx<nx;bx++){
       Pixel p[16];
@@ -294,15 +296,17 @@ void write_tile(const DDS& file,const Level& level,const std::array<Output*,6>& 
       }
       if(e2)encode_etc2a1(p,options.quality,scratch.row_a.data()+bx*8);
       if(e1)encode_etc1(p,options.quality,scratch.row_b.data()+bx*8);
+      if(rgba)encode_etc2rgba(p,options.quality,scratch.row_rgba.data()+bx*16);
     }
     uint64_t blockIndex=uint64_t(tile_y/4+row)*stride+uint64_t(tile_x/4);
-    for(int k=4;k<6;k++){
+    for(unsigned k=4;k<format_count;k++){
       auto* o=outs[k];if(!o)continue;
-      const Byte* bytes=k==4?scratch.row_a.data():scratch.row_b.data();
+      const Byte* bytes=k==4?scratch.row_a.data():k==5?scratch.row_b.data():scratch.row_rgba.data();
+      const size_t block_bytes=o->spec.bytes;
       if(options.on_tile)options.on_tile({Format(k),level_index,mip_count,level.w,level.h,
         uint32_t(tile_x),uint32_t(tile_y+row*4),uint32_t(tw),uint32_t(std::min(4,th-row*4)),
-        4,4,bytes,size_t(nx)*8});
-      if(o->fd>=0)write_exact(o->fd,bytes,size_t(nx)*8,o->payloads[level_index]+blockIndex*8,o->temp.string());
+        4,4,bytes,size_t(nx)*block_bytes});
+      if(o->fd>=0)write_exact(o->fd,bytes,size_t(nx)*block_bytes,o->payloads[level_index]+blockIndex*block_bytes,o->temp.string());
     }
   }
   scratch.etc_ns+=nanos(a,now());
@@ -415,7 +419,7 @@ void transcode_compressed_tile(const DDS& file,const Level& level,Output& o,int 
     // pixel decode nor the full encoder. Uncompressed sources have no such
     // palette and fall through to the index-targeted path below.
     if(compressed){
-      source=file.data.data()+level.offset+
+      source=file.source_data()+level.offset+
           (uint64_t(row/4)*source_stride+column/4)*block_bytes;
       if(codec==SourceCodec::BC1){
         accepted=native_astc_transcode_bc1_opaque(source,candidate);
@@ -518,7 +522,7 @@ void direct_compressed_tile(const DDS& file,const Level& level,Output& o,int til
   for(int block_row=0;block_row<ny;block_row++)for(int block_column=0;block_column<nx;block_column++){
     const uint32_t column=uint32_t(tile_x+block_column*4),row=uint32_t(tile_y+block_row*4);
     Byte* output=scratch.encoded.data()+(block_row*nx+block_column)*16;
-    const Byte* source=file.data.data()+level.offset+
+    const Byte* source=file.source_data()+level.offset+
         (uint64_t(row/4)*source_stride+column/4)*block_bytes;
     const bool full_block=column+4<=level.w&&row+4<=level.h;
     Byte candidate[16];
@@ -643,7 +647,7 @@ struct TileJob {
 // and paid thread setup cost per level, which is expensive on Android; a flat
 // job list keeps every worker busy across level boundaries.
 void process_all_levels(const DDS& file,const std::vector<Level>& levels,
-                        const std::vector<std::array<Output*,6>>& outputs,
+                        const std::vector<std::array<Output*,format_count>>& outputs,
                         unsigned threads,const CpuDispatch& cpu,const Options& options,AstcShared& shared,
                         unsigned mip_count,std::vector<std::unique_ptr<Worker>>& workers){
   std::vector<TileJob> jobs;
@@ -769,13 +773,13 @@ void process_all_levels(const DDS& file,const std::vector<Level>& levels,
 }
 } // anonymous namespace
 int convert(const Options& opt){
-  if(!opt.target_mask || (opt.target_mask&~0x3fu))throw Error("target_mask must select one or more of six formats");
+  if(!opt.target_mask || (opt.target_mask&~((1u<<format_count)-1)))throw Error("target_mask must select one or more supported formats");
   if(!opt.write_files&&!opt.on_tile)throw Error("streaming requires on_tile callback");
 #ifndef RETEXCON_DIAGNOSTICS
   if(!opt.diagnostics_csv.empty())
     throw Error("diagnostics_csv requires a build configured with RETEXCON_DIAGNOSTICS=ON");
 #endif
-  auto file=DDS(opt.input,opt.source_astc);
+  auto file=opt.input_data?DDS(opt.input_data,opt.input_size,opt.source_astc):DDS(opt.input,opt.source_astc);
   if(opt.flip_source_block_rows && !opt.source_astc)throw Error("--flip-source-block-rows requires an explicit ASTC source override");
 #ifdef RETEXCON_ASTC_REQUIRES_NEON
   choose_cpu("neon");
@@ -811,8 +815,8 @@ int convert(const Options& opt){
   fs::path dir=opt.output_dir;
   if(fs::exists(dir)&&!fs::is_directory(dir))throw Error("output path exists but is not a directory");
   // Reserve first: all pointer references remain stable through the full mip chain.
-  std::vector<Output> all;all.reserve(size_t(count)*4+2);
-  std::vector<std::array<size_t,6>> indices(count);
+  std::vector<Output> all;all.reserve(size_t(count)*4+3);
+  std::vector<std::array<size_t,format_count>> indices(count);
   for(auto& ids:indices)ids.fill(SIZE_MAX);
   const std::string stem=opt.input.stem().string();
   // Preflight: one native ASTC file per mip/footprint.
@@ -832,7 +836,7 @@ int convert(const Options& opt){
   }
   // ETC KTX1 is unified: one file per format contains all selected mips, with
   // each level's imageSize DWORD followed by its compressed bytes (largest first).
-  for(unsigned fmt=4;fmt<6;fmt++){
+  for(unsigned fmt=4;fmt<format_count;fmt++){
     if(!(opt.target_mask & (1u<<fmt)))continue;
     const auto& f=formats[fmt];Output o;o.spec=f;o.header_levels=count;
     o.top_w=selected_levels[0].w;o.top_h=selected_levels[0].h;
@@ -841,7 +845,7 @@ int convert(const Options& opt){
     uint64_t cursor=92;
     for(unsigned lev=0;lev<count;lev++){
       const auto& l=selected_levels[lev];
-      uint64_t sz=mul64(mul64(ceildiv(l.w,4),ceildiv(l.h,4),"ETC blocks"),8,"ETC imageSize");
+      uint64_t sz=mul64(mul64(ceildiv(l.w,4),ceildiv(l.h,4),"ETC blocks"),f.bytes,"ETC imageSize");
       if(sz>UINT32_MAX)throw Error(o.final.string()+": mip "+std::to_string(lev)+" KTX imageSize exceeds UINT32_MAX");
       o.images[lev]=uint32_t(sz);
       o.payloads[lev]=add64(cursor,4,"KTX imageSize field");
@@ -878,10 +882,10 @@ int convert(const Options& opt){
         }
       }
     }
-    std::vector<std::array<Output*,6>> level_outputs(count);
+    std::vector<std::array<Output*,format_count>> level_outputs(count);
     for(unsigned lev=0;lev<count;lev++){
       const auto& l=selected_levels[lev];
-      for(unsigned j=0;j<6;j++)if(indices[lev][j]!=SIZE_MAX)level_outputs[lev][j]=&all[indices[lev][j]];
+      for(unsigned j=0;j<format_count;j++)if(indices[lev][j]!=SIZE_MAX)level_outputs[lev][j]=&all[indices[lev][j]];
       std::cerr<<"DDS mip "<<lev<<" ("<<l.w<<"x"<<l.h<<")\n";
     }
     process_all_levels(file,selected_levels,level_outputs,threads,cpu,opt,shared,count,workers);

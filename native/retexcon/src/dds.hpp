@@ -13,6 +13,8 @@ class MappedFile {
 #endif
 public:
   explicit MappedFile(const std::filesystem::path& path);
+  // Non-owning view of caller memory, which must outlive this object.
+  MappedFile(const Byte* bytes,size_t size):ptr_(bytes),size_(size){}
   ~MappedFile();
   MappedFile(const MappedFile&)=delete;
   MappedFile& operator=(const MappedFile&)=delete;
@@ -21,10 +23,17 @@ public:
 };
 struct DDS {
   MappedFile data;
+  // PNG input is normalized to tightly packed RGBA8 here. DDS input continues
+  // to point at `data` and stays zero-copy.
+  std::vector<Byte> decoded;
   SourceCodec codec{};
   std::vector<Level> levels;
   int rbyte{},gbyte{},bbyte{},abyte{-1};
   explicit DDS(const std::filesystem::path& p,int astc_override=0);
+  DDS(const Byte* bytes,size_t size,int astc_override=0);
+  const Byte* source_data()const{return decoded.empty()?data.data():decoded.data();}
+private:
+  void parse(int astc_override);
 };
 using BCColorDecoder=void(*)(const Byte*,Pixel*,bool);
 void decode_bc_color_scalar(const Byte* color,Pixel* dst,bool force4);

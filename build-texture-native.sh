@@ -32,6 +32,7 @@ fi
 
 sources=(
   "$SCRIPT_DIR/src/texture-core/src/main/cpp/texture_lab_jni.cpp"
+  "$SCRIPT_DIR/src/texture-core/src/main/cpp/vulkan_texture_interop.cpp"
   "$RETEXCON/src/dds.cpp"
   "$RETEXCON/src/etc.cpp"
   "$RETEXCON/src/astc.cpp"
@@ -74,7 +75,7 @@ fi
   "${native_includes[@]}" \
   "${sources[@]}" \
   "${arm_objects[@]}" "${extra_objects[@]}" \
-  -shared -static-libstdc++ -pthread -llog -ldl -fuse-ld=lld \
+  -shared -static-libstdc++ -pthread -llog -ldl -lvulkan -lEGL -lGLESv2 -fuse-ld=lld \
   -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
   -o "$OUTPUT"
 

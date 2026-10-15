@@ -24,7 +24,7 @@
 namespace rtc {
 struct Error : std::runtime_error {using std::runtime_error::runtime_error;};
 enum class Quality {Fast,Balanced,Best};
-enum class Format : unsigned {ASTC4x4=0,ASTC6x6=1,ASTC8x8=2,ASTC10x10=3,ETC2_RGB8A1=4,ETC1_RGB8=5};
+enum class Format : unsigned {ASTC4x4=0,ASTC6x6=1,ASTC8x8=2,ASTC10x10=3,ETC2_RGB8A1=4,ETC1_RGB8=5,ETC2_RGBA8=6};
 enum class AstcBackend {Native,Arm};
 // Soft opts into the compressed-source pathway (PATHWAY.md): for an ASTC-4x4-only
 // Native request on a BC1/BC2/BC3 source, eligible blocks are transcoded straight
@@ -62,6 +62,9 @@ struct EncodedTile {
 using TileCallback=std::function<void(const EncodedTile&)>;
 struct Options {
   std::filesystem::path input,output_dir=".";
+  // Optional in-memory source read instead of `input`; must stay valid during convert().
+  const uint8_t* input_data=nullptr;
+  size_t input_size=0;
   Quality quality=Quality::Fast;
   unsigned threads=0; // auto unless set; set 1 to invoke callback on calling thread
   unsigned memory_mib=512;
@@ -69,7 +72,7 @@ struct Options {
   bool all_mips=true; // preserve supplied mips; generate any missing levels through 1x1
   bool flip_source_block_rows=false,force=false;
   bool write_files=true; // false: no output allocations/files; stream compressed tile callbacks
-  unsigned target_mask=0x3fu; // all six enabled by default
+  unsigned target_mask=0x3fu; // historical six by default; ETC2_RGBA8 is opt-in
   AstcBackend astc_backend=AstcBackend::Native;
   ReencodeMode mode=ReencodeMode::Soft; // direct compressed-source path for eligible BC->ASTC 4x4
   SoftPolicy soft_policy=SoftPolicy::Direct; // Soft acceptance policy; see SoftPolicy

@@ -5,6 +5,7 @@
 
 #include "cpu.hpp"
 #include "dds.hpp"
+#include "vulkan_texture_interop.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -351,4 +352,35 @@ Java_com_remixer_1dec_texture_core_NativeRetexcon_nativeImplementationName(
         (texture_lab_reencoder_name ? texture_lab_reencoder_name() : nullptr);
     if (!name || !*name) name = built_in_name();
     return env->NewStringUTF(name && *name ? name : "external reencoder");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_remixer_1dec_texture_core_VulkanTextureInterop_nativeUploadBcToGl(
+    JNIEnv* env,
+    jclass,
+    jint gl_texture,
+    jint vk_format,
+    jint width,
+    jint height,
+    jbyteArray payload
+) {
+    try {
+        if (!payload) throw std::runtime_error("Vulkan BC payload is null");
+        const jsize size = env->GetArrayLength(payload);
+        if (size <= 0) throw std::runtime_error("Vulkan BC payload is empty");
+        std::vector<uint8_t> bytes(static_cast<size_t>(size));
+        env->GetByteArrayRegion(payload, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+        if (env->ExceptionCheck()) return nullptr;
+        const std::string result = upload_bc_to_current_gl(
+            uint32_t(gl_texture),
+            uint32_t(vk_format),
+            uint32_t(width),
+            uint32_t(height),
+            bytes
+        );
+        return env->NewStringUTF(result.c_str());
+    } catch (const std::exception& error) {
+        throw_java(env, error);
+        return nullptr;
+    }
 }

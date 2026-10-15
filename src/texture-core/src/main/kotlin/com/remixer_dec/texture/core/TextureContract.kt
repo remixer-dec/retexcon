@@ -50,6 +50,10 @@ data class GpuFormat(
     val colorSpace: String = "linear",
     val glUploadFormat: Int = 0x1908,
     val glUploadType: Int = 0x1401,
+    // Non-zero routes the compressed payload through Vulkan. Vulkan expands
+    // mip 0 into an RGBA8 AHardwareBuffer which the current GLES context
+    // imports as an EGLImage; glInternalFormat describes that GLES view.
+    val vulkanSourceFormat: Int = 0,
 ) {
     init {
         require(blockWidth > 0 && blockHeight > 0) { "GPU block dimensions must be positive" }

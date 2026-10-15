@@ -6,7 +6,7 @@ namespace {
 void help(){std::cout<<R"(retexcon v0.2 — DDS to ASTC 4/6/8/10 + ETC2 RGB8A1 + ETC1
 Usage: retexcon input.dds [--out-dir DIR] [--mips all|top] [--quality fast|balanced|best]
   [--threads N|auto] [--memory-mib N] [--cpu auto|scalar|ssse3|neon] [--force]
-  [--targets astc|astc4x4,astc6x6,astc8x8,astc10x10,etc2a1,etc1|all]
+  [--targets astc|astc4x4,astc6x6,astc8x8,astc10x10,etc2a1,etc1,etc2rgba|all]
   [--mode soft|convert|transcode]
   [--soft-policy direct|strict] [--sparse 0|1]
   [--diagnostics FILE]
@@ -50,12 +50,13 @@ int main(int argc,char** argv){
           const std::string token=val.substr(start,comma==std::string::npos?std::string::npos:comma-start);
           if(token=="astc")mask|=0x0fu;
           else if(token=="etc")mask|=0x30u;
-          else if(token=="all")mask|=0x3fu;
+          else if(token=="all")mask|=0x7fu;
           else if(token=="astc4x4")mask|=1u<<0;
           else if(token=="astc6x6")mask|=1u<<1;
           else if(token=="astc8x8")mask|=1u<<2;
           else if(token=="astc10x10")mask|=1u<<3;
           else if(token=="etc2a1")mask|=1u<<4;
+          else if(token=="etc2rgba")mask|=rtc::format_bit(rtc::Format::ETC2_RGBA8);
           else if(token=="etc1")mask|=1u<<5;
           else throw rtc::Error("--targets unknown format: "+token);
           if(comma==std::string::npos)break;

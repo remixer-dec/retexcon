@@ -6,6 +6,59 @@ constexpr int mod[8][4]={{2,8,-2,-8},{5,17,-5,-17},{9,29,-9,-29},{13,42,-13,-42}
                          {18,60,-18,-60},{24,80,-24,-80},{33,106,-33,-106},{47,183,-47,-183}};
 constexpr int pmod[8][4]={{0,8,0,-8},{0,17,0,-17},{0,29,0,-29},{0,42,0,-42},
                           {0,60,0,-60},{0,80,0,-80},{0,106,0,-106},{0,183,0,-183}};
+// OpenGL ES 3.0 appendix C, table C.10 (8-bit alpha, not R11 EAC).
+constexpr int amod[16][8]={
+  {-3,-6,-9,-15,2,5,8,14},{-3,-7,-10,-13,2,6,9,12},
+  {-2,-5,-8,-13,1,4,7,12},{-2,-4,-6,-13,1,3,5,12},
+  {-3,-6,-8,-12,2,5,7,11},{-3,-7,-9,-11,2,6,8,10},
+  {-4,-7,-8,-11,3,6,7,10},{-3,-5,-8,-11,2,4,7,10},
+  {-2,-6,-8,-10,1,5,7,9},{-2,-5,-8,-10,1,4,7,9},
+  {-2,-4,-8,-10,1,3,7,9},{-2,-5,-7,-10,1,4,6,9},
+  {-3,-4,-7,-10,2,3,6,9},{-1,-2,-3,-10,0,1,2,9},
+  {-4,-6,-8,-9,3,5,7,8},{-3,-5,-7,-9,2,4,6,8}};
+void encode_alpha(const Pixel* px,Quality quality,Byte output[8]){
+  int lo=255,hi=0;
+  for(int i=0;i<16;i++){lo=std::min(lo,int(px[i].a));hi=std::max(hi,int(px[i].a));}
+  if(lo==hi){
+    // Table 13 selector 4 has modifier zero; keep the multiplier legal (1).
+    output[0]=Byte(lo);output[1]=0x1d;
+    uint64_t bits=0;for(int i=0;i<16;i++)bits=(bits<<3)|4;
+    for(int i=0;i<6;i++)output[2+i]=Byte(bits>>(40-i*8));
+    return;
+  }
+  uint32_t best=UINT32_MAX;
+  auto fit=[&](int table,int multiplier,int base){
+    base=std::clamp(base,0,255);
+    int palette[8];for(int s=0;s<8;s++)palette[s]=std::clamp(base+amod[table][s]*multiplier,0,255);
+    uint32_t error=0;uint64_t bits=0;
+    for(int x=0;x<4;x++)for(int y=0;y<4;y++){
+      const int alpha=px[y*4+x].a;
+      int selector=0,nearest=INT32_MAX;
+      for(int s=0;s<8;s++){
+        const int delta=alpha-palette[s],squared=delta*delta;
+        if(squared<nearest){nearest=squared;selector=s;}
+      }
+      error+=uint32_t(nearest);bits=(bits<<3)|uint64_t(selector);
+      if(error>=best)return;
+    }
+    best=error;output[0]=Byte(base);output[1]=Byte((multiplier<<4)|table);
+    for(int i=0;i<6;i++)output[2+i]=Byte(bits>>(40-i*8));
+  };
+  // Bounded range-seeded search: three base proposals, a small multiplier
+  // neighbourhood in fast/balanced, all multipliers in best. No allocations.
+  for(int table=0;table<16&&best;table++){
+    const int span=amod[table][7]-amod[table][3];
+    const int seed=std::clamp((hi-lo+span/2)/span,1,15);
+    const int radius=quality==Quality::Fast?1:2;
+    const int first=quality==Quality::Best?1:std::max(1,seed-radius);
+    const int last=quality==Quality::Best?15:std::min(15,seed+radius);
+    for(int m=first;m<=last&&best;m++){
+      fit(table,m,lo-amod[table][3]*m);
+      fit(table,m,hi-amod[table][7]*m);
+      fit(table,m,(lo+hi-(amod[table][3]+amod[table][7])*m+1)/2);
+    }
+  }
+}
 int expand(int v,int bits){return bits==5?((v<<3)|(v>>2)):((v<<4)|v);}
 int quant(int v,int bits){int max=(1<<bits)-1;return (v*max+127)/255;}
 // Sixteen bytes per fit; the entire search is stack-resident and allocation-free.
@@ -153,6 +206,11 @@ void encode(const Pixel* px,Quality q,bool pta,Byte output[8]){
 }
 void encode_etc1(const Pixel* rgba,Quality q,Byte output[8]){encode(rgba,q,false,output);}
 void encode_etc2a1(const Pixel* rgba,Quality q,Byte output[8]){encode(rgba,q,true,output);}
+void encode_etc2rgba(const Pixel* rgba,Quality q,Byte output[16]){
+  encode_alpha(rgba,q,output);
+  // ETC1 individual/differential blocks are also legal ETC2 RGB blocks.
+  encode_etc1(rgba,q,output+8);
+}
 void decode_etc(const Byte p[8],bool punchthrough,Pixel out[16]){
   bool opaque=(p[3]&2)!=0;
   bool diff=opaque||punchthrough;
@@ -171,6 +229,15 @@ void decode_etc(const Byte p[8],bool punchthrough,Pixel out[16]){
     int sub=flip?(y>=2):(x>=2);
     int delta=(punchthrough&&!opaque)?pmod[tab[sub]][sel]:mod[tab[sub]][sel];
     out[y*4+x]=transparent?Pixel{0,0,0,0}:Pixel{clamp8(q[sub][0]+delta),clamp8(q[sub][1]+delta),clamp8(q[sub][2]+delta),255};
+  }
+}
+void decode_etc2rgba(const Byte block[16],Pixel out[16]){
+  decode_etc(block+8,false,out);
+  uint64_t bits=0;for(int i=2;i<8;i++)bits=(bits<<8)|block[i];
+  const int base=block[0],multiplier=block[1]>>4,table=block[1]&15;
+  for(int x=0;x<4;x++)for(int y=0;y<4;y++){
+    const int selector=int((bits>>(45-3*(x*4+y)))&7);
+    out[y*4+x].a=clamp8(base+amod[table][selector]*multiplier);
   }
 }
 }

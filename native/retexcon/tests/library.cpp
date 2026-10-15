@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include <unistd.h>
@@ -37,8 +38,10 @@ int main(){
     rtc::Options o;o.input=path;o.output_dir=dir/"no-files";o.write_files=false;
     o.target_mask=rtc::format_bit(rtc::Format::ETC2_RGB8A1);o.threads=1;
     std::vector<rtc::EncodedTile> tiles;std::vector<std::vector<uint8_t>> data;
+    std::mutex tile_mutex;
     o.on_tile=[&](const rtc::EncodedTile& t){
-      if(std::this_thread::get_id()!=parent_thread)throw rtc::Error("single-thread callback ran off caller's thread");
+      if(o.threads==1&&std::this_thread::get_id()!=parent_thread)throw rtc::Error("single-thread callback ran off caller's thread");
+      std::lock_guard<std::mutex> lock(tile_mutex);
       tiles.push_back(t);data.emplace_back(t.data,t.data+t.byte_count);
     };
     CHECK(rtc::convert(o)==0);
@@ -63,6 +66,28 @@ int main(){
       unsigned alpha=((block[3]&2)!=0||sel!=2)?255:0;
       CHECK(alpha==(((x+y)%2)?255u:0u));
     }
+    // Full-alpha ETC2 streams 16-byte blocks through every supplied/generated
+    // mip, and writes a unified KTX with the matching format and image sizes.
+    o.target_mask=rtc::format_bit(rtc::Format::ETC2_RGBA8);
+    tiles.clear();data.clear();CHECK(rtc::convert(o)==0);
+    CHECK(tiles.size()==4&&tiles[0].format==rtc::Format::ETC2_RGBA8);
+    CHECK(tiles[0].byte_count==32&&tiles[1].byte_count==32);
+    CHECK(tiles[2].byte_count==16&&tiles[3].byte_count==16);
+    const auto single_thread=data;
+    o.threads=2;tiles.clear();data.clear();CHECK(rtc::convert(o)==0);
+    // Callback ordering can differ between workers; compare the matching mip/row.
+    for(size_t i=0;i<tiles.size();i++){
+      const size_t row=tiles[i].mip==0?tiles[i].y/4:tiles[i].mip+1;
+      CHECK(data[i]==single_thread[row]);
+    }
+    o.threads=1;o.write_files=true;tiles.clear();data.clear();CHECK(rtc::convert(o)==0);
+    std::ifstream ktx(o.output_dir/"input.etc2rgba.ktx",std::ios::binary);
+    std::vector<uint8_t> container((std::istreambuf_iterator<char>(ktx)),{});
+    auto word=[&](size_t offset){return uint32_t(container[offset])|uint32_t(container[offset+1])<<8|
+      uint32_t(container[offset+2])<<16|uint32_t(container[offset+3])<<24;};
+    CHECK(container.size()==200&&word(28)==0x9278&&word(56)==3);
+    CHECK(word(92)==64&&word(160)==16&&word(180)==16);
+    o.write_files=false;
     o.target_mask=rtc::format_bit(rtc::Format::ASTC6x6);
     tiles.clear();data.clear();CHECK(rtc::convert(o)==0);
     CHECK(tiles.size()==3);CHECK(tiles[0].byte_count==16);CHECK(tiles[1].byte_count==16);
