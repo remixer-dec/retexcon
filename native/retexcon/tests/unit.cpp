@@ -2,6 +2,7 @@
 #include "etc.hpp"
 #include "astc.hpp"
 #include "astc_native.hpp"
+#include "astc_ise.hpp"
 #include "cpu.hpp"
 #include "png.hpp"
 #include <array>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <vector>
 #include <zlib.h>
 using namespace rtc;
@@ -86,6 +88,65 @@ int main(){
   }
   std::mt19937 rng(12345);
   {
+    // Cover both bit directions, every byte crossing and the final block
+    // byte. The independent bit reader also checks zero-width ISE fields.
+    for(int trial=0;trial<64;trial++){
+      Byte block[16];for(auto& b:block)b=Byte(rng());
+      for(bool reversed:{false,true})for(int count=0;count<=8;count++)
+        for(int position=0;position+count<=128;position++){
+          unsigned expected=0;
+          for(int bit=0;bit<count;bit++){
+            const int spot=reversed?127-position-bit:position+bit;
+            expected|=unsigned((block[spot/8]>>(spot%8))&1u)<<bit;
+          }
+          CHECK(ise::detail::read_stream(block,position,count,reversed)==expected);
+        }
+    }
+  }
+  {
+    // Compare both dispatch paths against an exhaustive RGB-only selector
+    // search. Duplicate palettes exercise ties; alpha straddles the cutoff,
+    // and transparent texels must not contribute to the returned error.
+    const auto scalar=choose_cpu("scalar"),automatic=choose_cpu("auto");
+    for(int trial=0;trial<1000;trial++){
+      Pixel source[8];EtcPalette palette;
+      for(auto& p:source)p={Byte(rng()%256),Byte(rng()%256),Byte(rng()%256),Byte(rng()%256)};
+      for(auto& row:palette)for(auto& p:row)
+        p={Byte(rng()%256),Byte(rng()%256),Byte(rng()%256),255};
+      if(trial%4==0)for(auto& row:palette)row.fill(row[0]);
+      if(trial%4==1)for(auto& p:source)p.a=Byte(trial%256);
+      if(trial%4==2)for(int i=0;i<8;i++)source[i].a=Byte(i%2?127:128);
+      if(trial%4==3){
+        for(auto& p:source)p={255,255,255,255};
+        for(auto& row:palette)row.fill({0,0,0,255});
+      }
+      for(bool punchthrough:{false,true}){
+        uint32_t expected=UINT32_MAX;Byte expected_table=0,expected_selectors[8]{};
+        for(int table=0;table<8;table++){
+          uint32_t error=0;Byte selected[8]{};
+          for(int i=0;i<8;i++){
+            if(punchthrough&&source[i].a<128){selected[i]=2;continue;}
+            uint32_t nearest=UINT32_MAX;
+            for(int entry=0;entry<4;entry++){
+              if(punchthrough&&entry==2)continue;
+              const Pixel& p=palette[table][entry];
+              const int r=int(source[i].r)-p.r,g=int(source[i].g)-p.g,b=int(source[i].b)-p.b;
+              const uint32_t candidate=uint32_t(r*r+g*g+b*b);
+              if(candidate<nearest){nearest=candidate;selected[i]=Byte(entry);}
+            }
+            error+=nearest;
+          }
+          if(error<expected){expected=error;expected_table=Byte(table);std::copy_n(selected,8,expected_selectors);}
+        }
+        for(const auto& cpu:{scalar,automatic}){
+          Byte table=255,selected[8]{};
+          CHECK(cpu.select_etc(source,palette,punchthrough,table,selected)==expected);
+          CHECK(table==expected_table&&std::memcmp(selected,expected_selectors,8)==0);
+        }
+      }
+    }
+  }
+  {
     // Khronos C.10 example: base 103, table 13, multiplier 2. Selectors
     // 0..7 twice, in column order; this catches packing/transposition errors.
     const Byte block[16]={103,0x2d,0x05,0x39,0x77,0x05,0x39,0x77,
@@ -139,6 +200,23 @@ int main(){
       for(int i=0;i<16;i++)CHECK(decoded[i].a==(src[i].a<128?0:255));
       encode_etc1(src,q,out);decode_etc(out,false,decoded);
       for(int i=0;i<16;i++)CHECK(decoded[i].a==255);
+    }
+  }
+  {
+    // First use of each larger partition table can race across workers.
+    // Noisy blocks enter partition ranking with subregions larger than 16
+    // texels; bounds sanitizers also cover the reciprocal table here.
+    for(int footprint:{6,8,10}){
+      Pixel input[100];
+      for(auto& p:input)p={Byte(rng()%256),Byte(rng()%256),Byte(rng()%256),Byte(rng()%256)};
+      std::array<std::array<Byte,16>,4> output{};
+      std::array<std::thread,4> workers;
+      for(size_t i=0;i<workers.size();i++)workers[i]=std::thread([&,i]{
+        native_astc_encode_block(input,footprint,Quality::Balanced,output[i].data());
+      });
+      for(auto& worker:workers)worker.join();
+      Byte expected[16];native_astc_encode_block(input,footprint,Quality::Balanced,expected);
+      for(const auto& result:output)CHECK(std::memcmp(result.data(),expected,16)==0);
     }
   }
   {

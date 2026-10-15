@@ -482,8 +482,9 @@ struct SparseGrid {
   int node[16][4];
   int coef[16][4];
   int affected[8][16];
+  int influence[8][16];
   int affected_count[8];
-  constexpr SparseGrid(int wx,int wy):nnodes(wx*wy),count{},node{},coef{},affected{},affected_count{}{
+  constexpr SparseGrid(int wx,int wy):nnodes(wx*wy),count{},node{},coef{},affected{},influence{},affected_count{}{
     const int scale=(1024+2)/3;
     for(int y=0;y<4;y++)for(int x=0;x<4;x++){
       const int xw=std::min((scale*x*(wx-1)+32)>>6,(wx-1)*16);
@@ -504,7 +505,11 @@ struct SparseGrid {
       affected_count[index]=0;
       for(int texel=0;texel<16;texel++)
         for(int slot=0;slot<count[texel];slot++)
-          if(node[texel][slot]==index)affected[index][affected_count[index]++]=texel;
+          if(node[texel][slot]==index){
+            const int entry=affected_count[index]++;
+            affected[index][entry]=texel;
+            influence[index][entry]=coef[texel][slot];
+          }
     }
   }
 };
@@ -641,15 +646,23 @@ void assign_sparse_plane(const Pixel* pixels,int component,bool second,
                          const Pixel& low,const Pixel& high,Byte* levels){
   Pixel palette[65];
   for(int weight=0;weight<=64;weight++)palette[weight]=interpolate(low,high,weight);
+  int sums[16];
+  for(int texel=0;texel<16;texel++){
+    sums[texel]=8;
+    for(int slot=0;slot<grid.count[texel];slot++)
+      sums[texel]+=grid.coef[texel][slot]*values[levels[grid.node[texel][slot]]];
+  }
   for(int index=0;index<grid.nnodes;index++){
+    const int previous=values[levels[index]];
     int best_level=levels[index];
     uint32_t best=UINT32_MAX;
     for(int level=0;level<count;level++){
-      levels[index]=Byte(level);
+      const int delta=values[level]-previous;
       uint32_t error=0;
       for(int slot=0;slot<grid.affected_count[index];slot++){
         const int texel=grid.affected[index][slot];
-        const Pixel& decoded=palette[sparse_weight(grid,texel,levels,values)];
+        const int weight=(sums[texel]+grid.influence[index][slot]*delta)>>4;
+        const Pixel& decoded=palette[weight];
         const Byte* source=reinterpret_cast<const Byte*>(pixels+texel);
         const Byte* reconstructed=reinterpret_cast<const Byte*>(&decoded);
         if(second){
@@ -661,10 +674,15 @@ void assign_sparse_plane(const Pixel* pixels,int component,bool second,
             error+=uint32_t(difference*difference);
           }
         }
+        if(error>=best)break;
       }
       if(error<best){best=error;best_level=level;}
+      if(!best)break;
     }
     levels[index]=Byte(best_level);
+    const int delta=values[best_level]-previous;
+    for(int slot=0;slot<grid.affected_count[index];slot++)
+      sums[grid.affected[index][slot]]+=grid.influence[index][slot]*delta;
   }
 }
 // Per-channel weighted endpoint fit. Each channel uses its own plane's weights;
@@ -1093,8 +1111,8 @@ constexpr uint8_t select_partition(int seed,int x,int y,int footprint){
   block contents. The 1024 two-partition patterns are therefore a global constant
   table for a 4x4 block, computed once at compile time. The hot two-partition
   search then reads a 16-bit mask per seed instead of re-deriving the hash for
-  every texel of every block. (select_partition itself stays for other
-  footprints and the decoder.)
+  every texel of every block. select_partition also serves the larger-pattern
+  cache and the decoder.
 */
 struct PartitionMasks4 {
   uint16_t mask[1024]{};
@@ -1108,6 +1126,40 @@ struct PartitionMasks4 {
   }
 };
 constexpr PartitionMasks4 PART4{};
+// Cache the smaller side of each split as nonempty four-texel subsets. Each
+// group indexes a block-local table of exact projection sums, avoiding a
+// separate accumulation for every texel in the partition. Keep all seeds and
+// their original order, including duplicates, so ranking ties do not change.
+template<int Footprint>
+struct PartitionLists {
+  static constexpr int size=Footprint*Footprint;
+  struct Pattern {Byte count{},side{},group_count{};uint16_t groups[size/4]{};};
+  Pattern patterns[1024]{};
+  PartitionLists(){
+    for(int seed=0;seed<1024;seed++){
+      Byte parts[size];
+      int ones=0;
+      for(int texel=0;texel<size;texel++){
+        parts[texel]=select_partition(seed,texel%Footprint,texel/Footprint,Footprint);
+        ones+=parts[texel];
+      }
+      auto& pattern=patterns[seed];
+      pattern.side=Byte(ones<=size/2?1:0);
+      for(int group=0;group<size/4;group++){
+        int mask=0;
+        for(int bit=0;bit<4;bit++)if(parts[group*4+bit]==pattern.side){
+          mask|=1<<bit;++pattern.count;
+        }
+        if(mask)pattern.groups[pattern.group_count++]=uint16_t(group*16+mask);
+      }
+    }
+  }
+};
+template<int Footprint>
+const PartitionLists<Footprint>& partition_lists(){
+  static const PartitionLists<Footprint> table;
+  return table;
+}
 /*
   Distinct 4x4 two-partition patterns in ascending-seed order. Roughly half of
   the 1024 seeds hash to a pattern another seed already produced; ranking the
@@ -1345,11 +1397,14 @@ void try_two_partitions(const Pixel* pixels,bool opaque,int footprint,const Infi
       if(ranked_count<keep)ranked_count++;
     }
   };
-  // counts are 1..15, so the per-partition divide becomes a table multiply.
+  // Larger footprints can put up to 99 texels in one partition.
   // Using the exact double reciprocal is within one ulp of the previous divide
   // and only ever reorders near-tie candidates.
-  static const double inv_count[17]={0,1.0/1,1.0/2,1.0/3,1.0/4,1.0/5,1.0/6,1.0/7,1.0/8,
-                                     1.0/9,1.0/10,1.0/11,1.0/12,1.0/13,1.0/14,1.0/15,1.0/16};
+  static constexpr auto inv_count=[]{
+    std::array<double,101> values{};
+    for(size_t i=1;i<values.size();i++)values[i]=1.0/double(i);
+    return values;
+  }();
   auto score_of=[&](const int* sum,const int64_t* squared,const int* counts){
     float score=0;
     for(int part=0;part<2;part++){
@@ -1444,17 +1499,44 @@ void try_two_partitions(const Pixel* pixels,bool opaque,int footprint,const Infi
     }
 #endif
   }else{
-    for(int seed=0;seed<1024;seed++){
-      int sum[2]{},counts[2]{};
-      int64_t squared[2]{};
-      for(int texel=0;texel<size;texel++){
-        const int part=select_partition(seed,texel%footprint,texel/footprint,footprint);
-        counts[part]++;
-        sum[part]+=projection[texel];squared[part]+=projection_sq[texel];
-      }
-      if(!counts[0]||!counts[1])continue;
-      consider(score_of(sum,squared,counts),uint16_t(seed));
+    int total=0;
+    int64_t total_squared=0;
+    for(int texel=0;texel<size;texel++){
+      total+=projection[texel];total_squared+=projection_sq[texel];
     }
+    // Integer sums remain exact under regrouping. Build all 16 subsets of
+    // each four-texel group once, then reuse them across all 1,024 seeds.
+    int subset_sum[400];int64_t subset_squared[400];
+    for(int group=0;group<size/4;group++){
+      const int first=group*16;
+      subset_sum[first]=0;subset_squared[first]=0;
+      for(unsigned mask=1;mask<16;mask++){
+        const int bit=__builtin_ctz(mask),previous=first+int(mask&(mask-1));
+        subset_sum[first+mask]=subset_sum[previous]+projection[group*4+bit];
+        subset_squared[first+mask]=subset_squared[previous]+projection_sq[group*4+bit];
+      }
+    }
+    auto rank=[&](const auto& table){
+      for(int seed=0;seed<1024;seed++){
+        const auto& pattern=table.patterns[seed];
+        if(!pattern.count)continue;
+        int partial=0;
+        int64_t partial_squared=0;
+        for(int slot=0;slot<pattern.group_count;slot++){
+          const int subset=pattern.groups[slot];
+          partial+=subset_sum[subset];partial_squared+=subset_squared[subset];
+        }
+        int sum[2],counts[2];int64_t squared[2];
+        const int side=pattern.side;
+        sum[side]=partial;sum[1-side]=total-partial;
+        squared[side]=partial_squared;squared[1-side]=total_squared-partial_squared;
+        counts[side]=pattern.count;counts[1-side]=size-pattern.count;
+        consider(score_of(sum,squared,counts),uint16_t(seed));
+      }
+    };
+    if(footprint==6)rank(partition_lists<6>());
+    else if(footprint==8)rank(partition_lists<8>());
+    else rank(partition_lists<10>());
   }
   PROF_A(g_prof_rank,_tp0);
   const int passes=ASTC_2P_PASSES;
@@ -1581,10 +1663,8 @@ void try_two_partitions(const Pixel* pixels,bool opaque,int footprint,const Infi
   8-level 0x053+CEM12 (QUANT_192 endpoints) forms.
 */
 uint32_t fit_single_partition(const Pixel* pixels,bool opaque,int footprint,const Infill& info,
-                              const WeightEncoding& encoding,int pca_iters,int passes,
+                              const WeightEncoding& encoding,Pixel low,Pixel high,int passes,
                               Pixel& out_low,Pixel& out_high,Byte* out_grid){
-  Pixel low{},high{};
-  best_endpoints(pixels,info.size,low,high,pca_iters);
   Byte grid[16]{};
   if(footprint!=4)initialize_grid(pixels,footprint,low,high,encoding,grid);
   order_endpoints(low,high,grid,encoding);
@@ -1627,11 +1707,13 @@ void native_astc_encode_block(const Pixel* pixels,int footprint,Quality quality,
   Byte best_grid[16]{};
   uint32_t best_error=UINT32_MAX;
   const bool want_alpha=!opaque;
+  Pixel initial_low{},initial_high{};
+  best_endpoints(pixels,info.size,initial_low,initial_high,pca_iters);
   for(const SinglePartMode& mode:SINGLE_PART_MODES){
     if(want_alpha!=(mode.weights->cem==12))continue;
     Pixel low,high;Byte grid[16];
     const uint32_t error=fit_single_partition(pixels,opaque,footprint,info,*mode.weights,
-                                              pca_iters,passes,low,high,grid);
+                                              initial_low,initial_high,passes,low,high,grid);
     if(error<best_error){
       best_error=error;best_low=low;best_high=high;std::copy_n(grid,16,best_grid);
       chosen=&mode;

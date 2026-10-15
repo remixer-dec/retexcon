@@ -80,7 +80,22 @@ int main(){
       const size_t row=tiles[i].mip==0?tiles[i].y/4:tiles[i].mip+1;
       CHECK(data[i]==single_thread[row]);
     }
-    o.threads=1;o.write_files=true;tiles.clear();data.clear();CHECK(rtc::convert(o)==0);
+    // Multi-target conversion reuses the ETC1 bytes for ETC2's RGB half.
+    // Compare both outputs with the earlier independent full-alpha conversion.
+    o.threads=1;o.target_mask=rtc::format_bit(rtc::Format::ETC1_RGB8)|rtc::format_bit(rtc::Format::ETC2_RGBA8);
+    tiles.clear();data.clear();CHECK(rtc::convert(o)==0);
+    CHECK(tiles.size()==8);
+    for(size_t i=0;i<tiles.size();i++){
+      const size_t row=tiles[i].mip==0?tiles[i].y/4:tiles[i].mip+1;
+      if(tiles[i].format==rtc::Format::ETC2_RGBA8)CHECK(data[i]==single_thread[row]);
+      else{
+        CHECK(tiles[i].format==rtc::Format::ETC1_RGB8);
+        for(size_t block=0;block<data[i].size()/8;block++)
+          CHECK(std::memcmp(data[i].data()+block*8,single_thread[row].data()+block*16+8,8)==0);
+      }
+    }
+    o.target_mask=rtc::format_bit(rtc::Format::ETC2_RGBA8);
+    o.write_files=true;tiles.clear();data.clear();CHECK(rtc::convert(o)==0);
     std::ifstream ktx(o.output_dir/"input.etc2rgba.ktx",std::ios::binary);
     std::vector<uint8_t> container((std::istreambuf_iterator<char>(ktx)),{});
     auto word=[&](size_t offset){return uint32_t(container[offset])|uint32_t(container[offset+1])<<8|

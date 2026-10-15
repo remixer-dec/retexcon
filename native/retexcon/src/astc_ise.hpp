@@ -63,12 +63,15 @@ inline void write_bits(uint8_t* block,int position,int count,unsigned value,bool
   if(shift+count>8)block[byte+1]|=uint8_t(placed>>8);
 }
 inline unsigned read_stream(const uint8_t* block,int position,int count,bool reversed){
-  unsigned value=0;
-  for(int bit=0;bit<count;bit++){
-    const int spot=reversed?127-(position+bit):position+bit;
-    value|=unsigned((block[spot/8]>>(spot%8))&1u)<<bit;
-  }
-  return value;
+  // ISE fields contain at most eight bits. Read just the one or two bytes
+  // covering the field, including fields that end at the block boundary.
+  if(!count)return 0;
+  if(reversed)position=128-position-count;
+  const int byte=position>>3,shift=position&7;
+  unsigned value=block[byte]>>shift;
+  if(shift+count>8)value|=unsigned(block[byte+1])<<(8-shift);
+  value&=(1u<<count)-1;
+  return reversed?unsigned(reverse8[value])>>(8-count):value;
 }
 
 // Unpacked quint triplets <low,middle,high> for each packed value.

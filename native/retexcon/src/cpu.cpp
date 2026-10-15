@@ -8,6 +8,31 @@
 #endif
 #endif
 namespace rtc {
+uint32_t select_etc_scalar(const Pixel* pixels,const EtcPalette& palette,bool punchthrough,
+                           Byte& best_table,Byte* selectors){
+  uint32_t overall=UINT32_MAX;
+  for(unsigned table=0;table<8;table++){
+    uint32_t total=0;Byte selected[8];
+    for(unsigned texel=0;texel<8;texel++){
+      const Pixel& source=pixels[texel];
+      if(punchthrough&&source.a<128){selected[texel]=2;continue;}
+      uint32_t best=UINT32_MAX;unsigned index=0;
+      for(unsigned entry=0;entry<4;entry++){
+        if(punchthrough&&entry==2)continue;
+        const Pixel& color=palette[table][entry];
+        const int red=int(source.r)-color.r,green=int(source.g)-color.g,blue=int(source.b)-color.b;
+        const uint32_t error=uint32_t(red*red+green*green+blue*blue);
+        if(error<best){best=error;index=entry;}
+      }
+      total+=best;selected[texel]=Byte(index);
+      // A nonnegative partial error cannot beat the earlier table on a tie.
+      if(total>=overall)break;
+    }
+    if(total<overall){overall=total;best_table=Byte(table);std::copy_n(selected,8,selectors);}
+    if(!overall)break;
+  }
+  return overall;
+}
 uint32_t select_astc_palette_scalar(const Pixel* pixels,const Pixel* palette,unsigned count,Byte* selectors){
   uint32_t total=0;
   for(unsigned texel=0;texel<16;texel++){
@@ -39,7 +64,8 @@ CpuDispatch choose_cpu(const std::string& requested){
 #elif defined(__arm__) && defined(__linux__) && defined(HWCAP_NEON)
   available=(getauxval(AT_HWCAP)&HWCAP_NEON)!=0;
 #endif
-  if(available && (requested=="auto"||requested=="neon"))return {decode_bc_color_neon,"NEON",select_astc_palette_neon};
+  if(available && (requested=="auto"||requested=="neon"))
+    return {decode_bc_color_neon,"NEON",select_astc_palette_neon,select_etc_neon};
 #endif
   if(requested=="neon")throw Error("NEON requested but not available on this CPU/build");
   return {decode_bc_color_scalar,"scalar"};

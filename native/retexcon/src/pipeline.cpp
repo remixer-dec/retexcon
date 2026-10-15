@@ -296,7 +296,13 @@ void write_tile(const DDS& file,const Level& level,const std::array<Output*,form
       }
       if(e2)encode_etc2a1(p,options.quality,scratch.row_a.data()+bx*8);
       if(e1)encode_etc1(p,options.quality,scratch.row_b.data()+bx*8);
-      if(rgba)encode_etc2rgba(p,options.quality,scratch.row_rgba.data()+bx*16);
+      if(rgba){
+        Byte* output=scratch.row_rgba.data()+bx*16;
+        if(e1){
+          encode_eac_alpha(p,options.quality,output);
+          std::copy_n(scratch.row_b.data()+bx*8,8,output+8);
+        }else encode_etc2rgba(p,options.quality,output);
+      }
     }
     uint64_t blockIndex=uint64_t(tile_y/4+row)*stride+uint64_t(tile_x/4);
     for(unsigned k=4;k<format_count;k++){

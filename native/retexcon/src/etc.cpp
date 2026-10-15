@@ -1,4 +1,5 @@
 #include "etc.hpp"
+#include "cpu.hpp"
 #include <cmath>
 namespace rtc {
 namespace {
@@ -26,22 +27,36 @@ void encode_alpha(const Pixel* px,Quality quality,Byte output[8]){
     for(int i=0;i<6;i++)output[2+i]=Byte(bits>>(40-i*8));
     return;
   }
+  // Alpha often repeats (cutouts and antialiased edges). Fit each distinct
+  // value once, then weight its exact integer error by its frequency. Delay
+  // the 48-bit selector packing until a candidate actually improves the fit.
+  Byte values[16],counts[16]{},sample_of[16];
+  int samples=0;
+  for(int x=0;x<4;x++)for(int y=0;y<4;y++){
+    const Byte alpha=px[y*4+x].a;
+    int sample=0;
+    while(sample<samples&&values[sample]!=alpha)++sample;
+    if(sample==samples)values[samples++]=alpha;
+    ++counts[sample];sample_of[x*4+y]=Byte(sample);
+  }
   uint32_t best=UINT32_MAX;
   auto fit=[&](int table,int multiplier,int base){
     base=std::clamp(base,0,255);
     int palette[8];for(int s=0;s<8;s++)palette[s]=std::clamp(base+amod[table][s]*multiplier,0,255);
-    uint32_t error=0;uint64_t bits=0;
-    for(int x=0;x<4;x++)for(int y=0;y<4;y++){
-      const int alpha=px[y*4+x].a;
+    uint32_t error=0;Byte selectors[16];
+    for(int sample=0;sample<samples;sample++){
+      const int alpha=values[sample];
       int selector=0,nearest=INT32_MAX;
       for(int s=0;s<8;s++){
         const int delta=alpha-palette[s],squared=delta*delta;
         if(squared<nearest){nearest=squared;selector=s;}
       }
-      error+=uint32_t(nearest);bits=(bits<<3)|uint64_t(selector);
+      error+=uint32_t(nearest)*counts[sample];selectors[sample]=Byte(selector);
       if(error>=best)return;
     }
     best=error;output[0]=Byte(base);output[1]=Byte((multiplier<<4)|table);
+    uint64_t bits=0;
+    for(int texel=0;texel<16;texel++)bits=(bits<<3)|selectors[sample_of[texel]];
     for(int i=0;i<6;i++)output[2+i]=Byte(bits>>(40-i*8));
   };
   // Bounded range-seeded search: three base proposals, a small multiplier
@@ -61,71 +76,91 @@ void encode_alpha(const Pixel* px,Quality quality,Byte output[8]){
 }
 int expand(int v,int bits){return bits==5?((v<<3)|(v>>2)):((v<<4)|v);}
 int quant(int v,int bits){int max=(1<<bits)-1;return (v*max+127)/255;}
+// The same expanded channel and modifier recur across endpoint candidates.
+// Two immutable 8 KiB tables replace per-candidate channel clamping.
+constexpr auto channel_palettes(bool punchthrough){
+  std::array<std::array<Byte,32>,256> colors{};
+  for(int base=0;base<256;base++)for(int table=0;table<8;table++)for(int selector=0;selector<4;selector++)
+    colors[base][4*table+selector]=Byte(std::clamp(base+(punchthrough?pmod[table][selector]:mod[table][selector]),0,255));
+  return colors;
+}
+constexpr auto ETC_CHANNELS=channel_palettes(false);
+constexpr auto PUNCHTHROUGH_CHANNELS=channel_palettes(true);
 // Sixteen bytes per fit; the entire search is stack-resident and allocation-free.
-struct Fit {uint32_t err=UINT32_MAX;Byte q[3]{},tab{},sel[8]{};};
+struct Fit {uint32_t err;Byte q[3],tab,sel[8];};
 static_assert(sizeof(Fit)==16);
-struct CandidateSet{std::array<Fit,64> v{};size_t count{};};
+// Only [0,count) is used; every fit is fully assigned before insertion.
+struct CandidateSet{std::array<Fit,64> v;size_t count{};};
 int xyindex(int flip,int sb,int i){
   int x=flip?i%4:(sb*2+i%2);
   int y=flip?(sb*2+i/4):i/2;
   return y*4+x;
 }
-static uint32_t fit_selectors(const Pixel* px,int flip,int sb,bool pta,int rgb[3],Byte& best_table,Byte sels[8]){
-  uint32_t overall=UINT32_MAX;
-  int choices=pta?3:4;
+static uint32_t fit_selectors(const Pixel* px,bool pta,const int rgb[3],Byte& best_table,Byte sels[8]){
+  EtcPalette palette;
+  const auto& channels=pta?PUNCHTHROUGH_CHANNELS:ETC_CHANNELS;
+  const auto& red=channels[rgb[0]];
+  const auto& green=channels[rgb[1]];
+  const auto& blue=channels[rgb[2]];
   for(int tab=0;tab<8;tab++){
-    uint32_t total=0;Byte sel[8]{};
-    for(int i=0;i<8;i++){
-      Pixel p=px[xyindex(flip,sb,i)];
-      if(pta && p.a<128){sel[i]=2;continue;}
-      int best=-1;uint32_t be=UINT32_MAX;
-      for(int j=0;j<choices;j++){
-        int s=(pta && j==2)?3:j;
-        int offs=pta?pmod[tab][s]:mod[tab][s];
-        int dr=int(p.r)-std::clamp(rgb[0]+offs,0,255);
-        int dg=int(p.g)-std::clamp(rgb[1]+offs,0,255);
-        int db=int(p.b)-std::clamp(rgb[2]+offs,0,255);
-        uint32_t e=uint32_t(dr*dr+dg*dg+db*db);
-        if(e<be){be=e;best=s;}
-      }
-      total+=be;sel[i]=best;
+    for(int selector=0;selector<4;selector++){
+      const int entry=4*tab+selector;
+      palette[tab][selector]={red[entry],green[entry],blue[entry],255};
     }
-    if(total<overall){overall=total;best_table=tab;std::copy(sel,sel+8,sels);}
   }
-  return overall;
+  static const EtcSelector select=choose_cpu("auto").select_etc;
+  return select(px,palette,pta,best_table,sels);
 }
-// PCA-biased endpoint search. One 8-pixel covariance estimate narrows the
-// endpoint search from an r*g*b volume (125 fits per subblock for "best") to
-// fewer than 48 targeted fits; no heap allocations or per-candidate decoding.
-CandidateSet make_candidates(const Pixel* px,int flip,int sb,int bits,bool pta,int radius){
+struct Subblock {Pixel pixels[8];int average[3];double axis[3];};
+Subblock prepare_subblock(const Pixel* px,int flip,int sb,bool pta,int radius){
+  Subblock block{};
+  for(int i=0;i<8;i++)block.pixels[i]=px[xyindex(flip,sb,i)];
   double avg[3]{},cov[3][3]{};int weight=0;
-  for(int i=0;i<8;i++){
-    Pixel p=px[xyindex(flip,sb,i)];if(pta && p.a<128)continue;
+  for(const Pixel& p:block.pixels){
+    if(pta&&p.a<128)continue;
     avg[0]+=p.r;avg[1]+=p.g;avg[2]+=p.b;++weight;
   }
   if(weight)for(double& x:avg)x/=weight;
-  for(int i=0;i<8;i++){
-    Pixel p=px[xyindex(flip,sb,i)];if(pta && p.a<128)continue;
+  for(int c=0;c<3;c++)block.average[c]=int(std::lround(avg[c]));
+  // Fast uses only the average. Other qualities reuse one PCA estimate for
+  // the 4-bit and 5-bit endpoint searches of this split.
+  if(!radius)return block;
+  for(const Pixel& p:block.pixels){
+    if(pta&&p.a<128)continue;
     const double v[3]={p.r-avg[0],p.g-avg[1],p.b-avg[2]};
     for(int c=0;c<3;c++)for(int d=0;d<3;d++)cov[c][d]+=v[c]*v[d];
   }
-  double axis[3]={1.,1.,1.};
+  double* axis=block.axis;
+  axis[0]=axis[1]=axis[2]=1.;
   for(int i=0;i<4;i++){
     double v[3]{};for(int c=0;c<3;c++)for(int d=0;d<3;d++)v[c]+=cov[c][d]*axis[d];
     double len=std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
     if(len<1e-8)break;
     for(int c=0;c<3;c++)axis[c]=v[c]/len;
   }
-  int center[3]{};for(int c=0;c<3;c++)center[c]=quant(int(std::lround(avg[c])),bits);
+  return block;
+}
+// PCA-biased endpoint search. One 8-pixel covariance estimate narrows the
+// endpoint search from an r*g*b volume (125 fits per subblock for "best") to
+// fewer than 48 targeted fits; no heap allocations or per-candidate decoding.
+CandidateSet make_candidates(const Subblock& block,int bits,bool pta,int radius){
+  const double* axis=block.axis;
+  int center[3]{};for(int c=0;c<3;c++)center[c]=quant(block.average[c],bits);
   const int lim=(1<<bits)-1;
   CandidateSet out;
+  // Every proposal lies within two steps of center. Remember the 5^3 local
+  // positions directly instead of rescanning all previous candidates.
+  uint64_t seen[2]{};
   auto add=[&](int r,int g,int b){
     r=std::clamp(r,0,lim);g=std::clamp(g,0,lim);b=std::clamp(b,0,lim);
-    for(size_t i=0;i<out.count;i++)if(out.v[i].q[0]==r&&out.v[i].q[1]==g&&out.v[i].q[2]==b)return;
+    const unsigned position=unsigned(((r-center[0]+2)*5+g-center[1]+2)*5+b-center[2]+2);
+    const uint64_t mask=uint64_t(1)<<(position%64);
+    if(seen[position/64]&mask)return;
+    seen[position/64]|=mask;
     if(out.count>=out.v.size())throw Error("internal ETC PCA candidate capacity");
     Fit f;f.q[0]=Byte(r);f.q[1]=Byte(g);f.q[2]=Byte(b);
     int rgb[3]={expand(r,bits),expand(g,bits),expand(b,bits)};
-    f.err=fit_selectors(px,flip,sb,pta,rgb,f.tab,f.sel);
+    f.err=fit_selectors(block.pixels,pta,rgb,f.tab,f.sel);
     out.v[out.count++]=f;
   };
   add(center[0],center[1],center[2]);
@@ -170,16 +205,20 @@ void encode(const Pixel* px,Quality q,bool pta,Byte output[8]){
   bool allOpaque=true;for(int i=0;i<16;i++)allOpaque &= px[i].a>=128;
   uint64_t best=UINT64_MAX;
   for(int flip=0;flip<2;flip++){
+    const bool cutout=pta&&!allOpaque;
+    const Subblock first=prepare_subblock(px,flip,0,cutout,radius);
+    const Subblock second=prepare_subblock(px,flip,1,cutout,radius);
     // ETC1 individual mode; forbidden in ETC2 RGB8A1 even when entirely opaque.
     if(!pta){
-      auto a=make_candidates(px,flip,0,4,false,radius);
-      auto b=make_candidates(px,flip,1,4,false,radius);
+      auto a=make_candidates(first,4,false,radius);
+      auto b=make_candidates(second,4,false,radius);
       const Fit* aa=&*std::min_element(a.v.begin(),a.v.begin()+a.count,[](auto& l,auto& r){return l.err<r.err;});
       const Fit* bb=&*std::min_element(b.v.begin(),b.v.begin()+b.count,[](auto& l,auto& r){return l.err<r.err;});
       if(aa->err+bb->err<best){best=aa->err+bb->err;make_block(*aa,*bb,flip,false,true,output);}
+      if(!best)return;
     }
-    auto a=make_candidates(px,flip,0,5,pta&&!allOpaque,radius);
-    auto b=make_candidates(px,flip,1,5,pta&&!allOpaque,radius);
+    auto a=make_candidates(first,5,cutout,radius);
+    auto b=make_candidates(second,5,cutout,radius);
     for(size_t i=0;i<a.count;i++)for(size_t j=0;j<b.count;j++){
       const auto& f=a.v[i];const auto& g=b.v[j];
       bool legal=true;for(int c=0;c<3;c++){
@@ -187,6 +226,7 @@ void encode(const Pixel* px,Quality q,bool pta,Byte output[8]){
       if(legal && f.err+g.err<best){best=f.err+g.err;
         make_block(f,g,flip,true,true,output);
         if(pta && !allOpaque)output[3]&=Byte(~2u);
+        if(!best)return;
       }
     }
   }
@@ -195,17 +235,21 @@ void encode(const Pixel* px,Quality q,bool pta,Byte output[8]){
   // apart: approximate both from their combined average and fit selectors anew.
   uint64_t avg[3]{};int count=0;
   for(int i=0;i<16;i++)if(!pta || px[i].a>=128){avg[0]+=px[i].r;avg[1]+=px[i].g;avg[2]+=px[i].b;count++;}
-  Fit a,b;int rgb[3]{};
+  Fit a{},b{};int rgb[3]{};
   for(int c=0;c<3;c++)a.q[c]=b.q[c]=count?quant(int(avg[c]/count),5):0;
   for(int c=0;c<3;c++)rgb[c]=expand(a.q[c],5);
-  a.err=fit_selectors(px,0,0,pta&&!allOpaque,rgb,a.tab,a.sel);
-  b.err=fit_selectors(px,0,1,pta&&!allOpaque,rgb,b.tab,b.sel);
+  const bool cutout=pta&&!allOpaque;
+  const Subblock first=prepare_subblock(px,0,0,cutout,0);
+  const Subblock second=prepare_subblock(px,0,1,cutout,0);
+  a.err=fit_selectors(first.pixels,cutout,rgb,a.tab,a.sel);
+  b.err=fit_selectors(second.pixels,cutout,rgb,b.tab,b.sel);
   make_block(a,b,0,true,true,output);
   if(pta && !allOpaque)output[3]&=Byte(~2u);
 }
 }
 void encode_etc1(const Pixel* rgba,Quality q,Byte output[8]){encode(rgba,q,false,output);}
 void encode_etc2a1(const Pixel* rgba,Quality q,Byte output[8]){encode(rgba,q,true,output);}
+void encode_eac_alpha(const Pixel* rgba,Quality q,Byte output[8]){encode_alpha(rgba,q,output);}
 void encode_etc2rgba(const Pixel* rgba,Quality q,Byte output[16]){
   encode_alpha(rgba,q,output);
   // ETC1 individual/differential blocks are also legal ETC2 RGB blocks.
