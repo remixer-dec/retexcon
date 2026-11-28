@@ -10,7 +10,7 @@ struct PngImage {
   std::vector<Byte> rgba;
 };
 
-bool is_png(const Byte* data,size_t size);
-PngImage decode_png(const Byte* data,size_t size);
+bool is_png(const Byte *data, size_t size);
+PngImage decode_png(const Byte *data, size_t size);
 
 } // namespace rtc

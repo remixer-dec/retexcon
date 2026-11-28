@@ -24,23 +24,27 @@ constexpr uint32_t kReencodeRequestMask = 0x7ffu;
 
 constexpr unsigned encode_reencode_threads(unsigned threads) {
   switch (threads) {
-    case 1: return 1;
-    case 2: return 2;
-    case 4: return 3;
-    case 8: return 4;
-    default: return 0;  // 0/auto
+  case 1:
+    return 1;
+  case 2:
+    return 2;
+  case 4:
+    return 3;
+  case 8:
+    return 4;
+  default:
+    return 0; // 0/auto
   }
 }
+
 constexpr unsigned decode_reencode_threads(unsigned code) {
   return code == 0 ? 0u : (1u << (code - 1));
 }
 
 constexpr uint32_t encode_reencode_request(Format format, ReencodeMode mode, unsigned threads,
                                            AstcBackend backend, bool sparse = false) {
-  return (uint32_t(format) & 0xfu) |
-         ((uint32_t(mode) & 0x3u) << 4) |
-         ((encode_reencode_threads(threads) & 0x7u) << 6) |
-         ((uint32_t(backend) & 0x1u) << 9) |
+  return (uint32_t(format) & 0xfu) | ((uint32_t(mode) & 0x3u) << 4) |
+         ((encode_reencode_threads(threads) & 0x7u) << 6) | ((uint32_t(backend) & 0x1u) << 9) |
          (sparse ? (1u << 10) : 0u);
 }
 
@@ -63,16 +67,20 @@ constexpr ReencodeTargetSpec reencode_spec_from_request(uint32_t request) {
   const bool sparse = (request >> 10) & 0x1u;
   const bool valid = (request & ~kReencodeRequestMask) == 0 &&
                      format <= uint32_t(Format::ETC1_RGB8) &&
-                     mode <= uint32_t(ReencodeMode::Transcode) &&
-                     thread_code <= 4;
-  return {Format(format), AstcBackend(backend), decode_reencode_threads(thread_code),
-          ReencodeMode(mode), valid, sparse};
+                     mode <= uint32_t(ReencodeMode::Transcode) && thread_code <= 4;
+  return {Format(format),
+          AstcBackend(backend),
+          decode_reencode_threads(thread_code),
+          ReencodeMode(mode),
+          valid,
+          sparse};
 }
 
-static_assert(encode_reencode_request(Format::ASTC6x6, ReencodeMode::Soft, 4, AstcBackend::Native) ==
-              (1u | (1u << 4) | (3u << 6)));
-static_assert(reencode_spec_from_request(encode_reencode_request(
-                  Format::ASTC4x4, ReencodeMode::Transcode, 8, AstcBackend::Arm, true))
+static_assert(encode_reencode_request(Format::ASTC6x6, ReencodeMode::Soft, 4,
+                                      AstcBackend::Native) == (1u | (1u << 4) | (3u << 6)));
+static_assert(reencode_spec_from_request(encode_reencode_request(Format::ASTC4x4,
+                                                                 ReencodeMode::Transcode, 8,
+                                                                 AstcBackend::Arm, true))
                   .threads == 8);
 
 // Resolve a target's thread policy into rtc::Options::threads. Zero means let
@@ -81,9 +89,10 @@ static_assert(reencode_spec_from_request(encode_reencode_request(
 // auto as 0 is important for the Arm backend, whose per-worker contexts make
 // the memory cap more restrictive than the raw core count.
 inline unsigned reencode_thread_count(unsigned requested) {
-  if (!requested) return 0;
+  if (!requested)
+    return 0;
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   return std::min(requested, hw);
 }
 
-}  // namespace rtc
+} // namespace rtc

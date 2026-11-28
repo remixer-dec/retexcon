@@ -1,0 +1,10 @@
+BasedOnStyle: LLVM
+AlignEscapedNewlines: Left
+ColumnLimit: 100
+AllowShortFunctionsOnASingleLine: Empty
+BreakStringLiterals: false
+FixNamespaceComments: false
+ReflowComments: false
+SeparateDefinitionBlocks: Always
+SortIncludes: Never
+SortUsingDeclarations: Never
