@@ -1,4 +1,7 @@
 #include "dds.hpp"
+#ifdef MBT_NATIVE_MEMORY
+#include "textures/texture_native_internal.h"
+#endif
 #include "astc.hpp"
 #include "png.hpp"
 #include <cstring>
@@ -18,7 +21,14 @@ MappedFile::MappedFile(const std::filesystem::path& path){
   struct stat st{}; if(::fstat(fd,&st)<0 || st.st_size<0){::close(fd);throw Error("cannot stat input");}
   if(uint64_t(st.st_size)>SIZE_MAX){::close(fd);throw Error("input too large to map");}
   size_=size_t(st.st_size);
-  if(size_){void* map=::mmap(nullptr,size_,PROT_READ,MAP_PRIVATE,fd,0);
+  if(size_){
+#ifdef MBT_NATIVE_MEMORY
+    void* map;
+    try { map=mbt_native::map(size_,PROT_READ,MAP_PRIVATE,fd,0); }
+    catch (...) { ::close(fd); throw; }
+#else
+    void* map=::mmap(nullptr,size_,PROT_READ,MAP_PRIVATE,fd,0);
+#endif
     if(map!=MAP_FAILED){ptr_=static_cast<const Byte*>(map);mapped_=true;}}
   ::close(fd);
   if(mapped_||!size_)return;
@@ -36,12 +46,58 @@ MappedFile::MappedFile(const std::filesystem::path& path){
 }
 MappedFile::~MappedFile(){
 #if defined(__unix__) || defined(__APPLE__)
-  if(mapped_)::munmap(const_cast<Byte*>(ptr_),size_);
+  if(mapped_){
+#ifdef MBT_NATIVE_MEMORY
+    mbt_native::unmap(const_cast<Byte*>(ptr_),size_);
+#else
+    ::munmap(const_cast<Byte*>(ptr_),size_);
+#endif
+  }
 #endif
 }
 static int maskbyte(uint32_t m,int bytes){
   for(int i=0;i<bytes;i++) if(m==(0xffu<<(8*i)))return i;
-  throw Error("DDS RGB(A) mask must be a distinct complete byte within the pixel");
+  return -1;
+}
+// One masked channel of an uncompressed pixel, scaled to 8 bits.
+static Byte channel(uint32_t pixel,uint32_t mask){
+  int shift=0;while(!((mask>>shift)&1u))++shift;
+  const uint64_t top=mask>>shift,value=(pixel&mask)>>shift;
+  return Byte((value*255u+top/2)/top);
+}
+static bool contiguous(uint32_t mask){
+  if(!mask)return true;
+  while(!(mask&1u))mask>>=1;
+  return (uint64_t(mask)&(uint64_t(mask)+1))==0;
+}
+// Any other uncompressed layout the masks describe (luminance L8/L16/A4L4/A8L8,
+// alpha A8, 16-bit RGB, 10-bit channels...) is expanded to tight RGBA8, as PNG
+// input is. Luminance fills red, green and blue, as D3D samples it; channels
+// without a mask read 0, alpha without one 255.
+static std::vector<Byte> expand_masked(const Byte* p,std::vector<Level>& levels,uint32_t bytes,
+                                       const uint32_t (&masks)[4],bool luminance){
+  uint64_t total=0;
+  for(const Level& l:levels)total=add64(total,mul64(mul64(l.w,l.h,"pixels"),4,"RGBA bytes"),"RGBA bytes");
+  if(total>SIZE_MAX)throw Error("DDS expanded size too large");
+  std::vector<Byte> out(static_cast<size_t>(total));
+  uint64_t at=0;
+  for(Level& l:levels){
+    Byte* dst=out.data()+at;
+    for(uint32_t y=0;y<l.h;y++){
+      const Byte* row=p+l.offset+uint64_t(y)*l.pitch;
+      for(uint32_t x=0;x<l.w;x++,dst+=4){
+        uint32_t v=0;
+        for(uint32_t k=0;k<bytes;k++)v|=uint32_t(row[uint64_t(x)*bytes+k])<<(8*k);
+        dst[0]=masks[0]?channel(v,masks[0]):Byte(0);
+        dst[1]=luminance?dst[0]:masks[1]?channel(v,masks[1]):Byte(0);
+        dst[2]=luminance?dst[0]:masks[2]?channel(v,masks[2]):Byte(0);
+        dst[3]=masks[3]?channel(v,masks[3]):Byte(255);
+      }
+    }
+    l.pitch=l.w*4u;l.offset=at;l.bytes=uint64_t(l.w)*l.h*4u;
+    at+=l.bytes;
+  }
+  return out;
 }
 static uint64_t size_for(uint32_t w,uint32_t h,SourceCodec codec,uint32_t pitch){
   if(codec==SourceCodec::RGB24||codec==SourceCodec::RGBA32)
@@ -75,21 +131,35 @@ void DDS::parse(int astc_override){
   // A "volume" one slice deep is a 2D texture: some exporters set DDSD_DEPTH and
   // DDSCAPS2_VOLUME with depth 1 (Gekokujo's face maps), and D3D/the game load those as 2D.
   if(depth>1 || (caps2 & (0x200u|0xfc00u)))throw Error("DDS cubemap/volume unsupported at offset 24/112");
+  bool expand=false,luminance=false;
+  uint32_t masks[4]{};
   if((pf&4u)!=0){
     if(fourcc==0x30315844u)throw Error("DDS DX10 header/arrays not supported; payload begins at 148");
     if(fourcc==0x31545844u)codec=SourceCodec::BC1;
     else if(fourcc==0x33545844u)codec=SourceCodec::BC2;
     else if(fourcc==0x35545844u)codec=SourceCodec::BC3;
     else throw Error("DDS unsupported FourCC at byte 84");
-  } else if((pf&0x40u)!=0 && (bits==24||bits==32)){
-    codec=bits==24?SourceCodec::RGB24:SourceCodec::RGBA32;
-    uint32_t r=u32(p+92),g=u32(p+96),b=u32(p+100),a=u32(p+104);
-    if((r&g)||(r&b)||(b&g)||(a&(r|g|b)))throw Error("DDS overlapping RGB(A) masks at offset 92");
-    if(bits==24 && (a||(pf&1u)))throw Error("DDS RGB24 must not declare an alpha channel");
-    if(bits==32 && ((pf&1u)!=0)!=(a!=0))throw Error("DDS RGBA32 alpha flag/mask mismatch");
-    rbyte=maskbyte(r,bits/8);gbyte=maskbyte(g,bits/8);bbyte=maskbyte(b,bits/8);
-    abyte=a?maskbyte(a,bits/8):-1;
-  } else throw Error("DDS unsupported pixel format (BC1/2/3, masked RGB24/RGBX32/RGBA32)");
+  } else if((pf&(0x40u|0x20000u|0x2u))!=0 && (bits==8||bits==16||bits==24||bits==32)){
+    // DDPF_RGB, DDPF_LUMINANCE (colour mask at 92) or DDPF_ALPHA; the alpha
+    // mask counts only with DDPF_ALPHAPIXELS or DDPF_ALPHA (X8R8G8B8 may fill it).
+    luminance=(pf&0x20000u)!=0;
+    const bool rgb=(pf&0x40u)!=0 && !luminance;
+    masks[0]=(rgb||luminance)?u32(p+92):0;
+    masks[1]=rgb?u32(p+96):0;masks[2]=rgb?u32(p+100):0;
+    masks[3]=(pf&3u)?u32(p+104):0;
+    const uint64_t limit=bits==32?0xffffffffull:(1ull<<bits)-1;
+    uint32_t seen=0;
+    for(uint32_t m:masks){
+      if(m>limit||!contiguous(m)||(seen&m))throw Error("DDS overlapping, split or oversized channel masks at offset 92");
+      seen|=m;
+    }
+    if(!seen)throw Error("DDS uncompressed pixel format without channel masks at offset 92");
+    rbyte=maskbyte(masks[0],bits/8);gbyte=maskbyte(masks[1],bits/8);bbyte=maskbyte(masks[2],bits/8);
+    abyte=masks[3]?maskbyte(masks[3],bits/8):-1;
+    // Whole-byte RGB(A) masks are read in place; everything else is expanded.
+    expand=!rgb||bits<24||rbyte<0||gbyte<0||bbyte<0||(masks[3]&&abyte<0)||(bits==24&&masks[3]);
+    codec=!expand&&bits==24?SourceCodec::RGB24:SourceCodec::RGBA32;
+  } else throw Error("DDS unsupported pixel format (BC1/2/3, uncompressed RGB, luminance or alpha)");
   if(astc_override){
     if(codec!=SourceCodec::BC3)throw Error("--input-codec ASTC override requires legacy DXT5 declaration");
     switch(astc_override){case 4:codec=SourceCodec::ASTC4;break;case 6:codec=SourceCodec::ASTC6;break;
@@ -106,7 +176,7 @@ void DDS::parse(int astc_override){
   // uncompressed mip rows. Never silently shear an RGB24 image with implicit
   // DWORD pitch; prefer an exact payload fit, then standard DWORD alignment.
   const bool raw=(codec==SourceCodec::RGB24||codec==SourceCodec::RGBA32);
-  const uint32_t bpp=codec==SourceCodec::RGB24?3u:4u;
+  const uint32_t bpp=expand?bits/8:codec==SourceCodec::RGB24?3u:4u;
   auto layout=[&](bool aligned,std::vector<Level>& result)->uint64_t{
     uint32_t lw=w,lh=h;uint64_t pos=128;result.clear();result.reserve(count);
     for(uint32_t i=0;i<count;i++){
@@ -129,8 +199,19 @@ void DDS::parse(int astc_override){
   uint64_t pos=0;
   if(a==n || (a!=UINT64_MAX && t!=n)){levels=std::move(aligned);pos=a;}
   else if(t!=UINT64_MAX){levels=std::move(tight);pos=t;}
+  else if(!astc_override && !(aligned.empty() && tight.empty())){
+    // A payload cut off inside its mip chain (SOTT ships such DXT5 files: whole top level,
+    // the rest partial) keeps the levels that lie wholly inside it; the missing ones are
+    // generated like those of a short chain.
+    levels=std::move(tight.size()>aligned.size()?tight:aligned);
+    pos=levels.back().offset+levels.back().bytes;
+  }
   else throw Error("DDS truncated payload near byte 128; tried DWORD-aligned and tight mip rows");
   if(astc_override && pos!=n)throw Error("legacy ASTC override requires exact payload size for every level");
+  if(expand){
+    decoded=expand_masked(p,levels,bits/8,masks,luminance);
+    rbyte=0;gbyte=1;bbyte=2;abyte=masks[3]?3:-1;
+  }
 }
 static Pixel unpack565(uint16_t v){int r=(v>>11)&31,g=(v>>5)&63,b=v&31;
   return {Byte((r<<3)|(r>>2)),Byte((g<<2)|(g>>4)),Byte((b<<3)|(b>>2)),255};}

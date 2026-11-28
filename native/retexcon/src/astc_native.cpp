@@ -1663,8 +1663,12 @@ void try_two_partitions(const Pixel* pixels,bool opaque,int footprint,const Infi
   8-level 0x053+CEM12 (QUANT_192 endpoints) forms.
 */
 uint32_t fit_single_partition(const Pixel* pixels,bool opaque,int footprint,const Infill& info,
-                              const WeightEncoding& encoding,Pixel low,Pixel high,int passes,
+                              const SinglePartMode& mode,Pixel low,Pixel high,int passes,
                               Pixel& out_low,Pixel& out_high,Byte* out_grid){
+  const WeightEncoding& encoding=*mode.weights;
+  // Order and score the endpoints the GPU will unpack. Quantizing RGB after
+  // ordering can reverse their sums and make the decoder apply blue contraction.
+  quantize_pair(low,high,opaque,*mode.endpoints);
   Byte grid[16]{};
   if(footprint!=4)initialize_grid(pixels,footprint,low,high,encoding,grid);
   order_endpoints(low,high,grid,encoding);
@@ -1678,7 +1682,7 @@ uint32_t fit_single_partition(const Pixel* pixels,bool opaque,int footprint,cons
     best_error=error;best_low=low;best_high=high;std::copy_n(grid,16,best_grid);
     if(!error||pass==passes)break;
     refine_endpoints(pixels,info,encoding,grid,low,high);
-    if(opaque){low.a=255;high.a=255;}
+    quantize_pair(low,high,opaque,*mode.endpoints);
     order_endpoints(low,high,grid,encoding);
   }
   out_low=best_low;out_high=best_high;std::copy_n(best_grid,16,out_grid);
@@ -1712,7 +1716,7 @@ void native_astc_encode_block(const Pixel* pixels,int footprint,Quality quality,
   for(const SinglePartMode& mode:SINGLE_PART_MODES){
     if(want_alpha!=(mode.weights->cem==12))continue;
     Pixel low,high;Byte grid[16];
-    const uint32_t error=fit_single_partition(pixels,opaque,footprint,info,*mode.weights,
+    const uint32_t error=fit_single_partition(pixels,opaque,footprint,info,mode,
                                               initial_low,initial_high,passes,low,high,grid);
     if(error<best_error){
       best_error=error;best_low=low;best_high=high;std::copy_n(grid,16,best_grid);

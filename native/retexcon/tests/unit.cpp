@@ -46,10 +46,9 @@ int main(){
     CHECK(image.codec==SourceCodec::BC3&&image.levels.size()==1);
     Pixel pixels[16];decode_source_block(image,image.levels[0],0,0,pixels,decode_bc_color_scalar,nullptr,false);
     for(const auto& pixel:pixels)CHECK(pixel.r==255&&pixel.g==0&&pixel.b==0&&pixel.a==255);
-    word(28,2);bool rejected=false;
-    try{DDS truncated(dds.data(),dds.size());}catch(const Error&){rejected=true;}
-    CHECK(rejected); // a genuinely declared missing mip still fails
-    word(28,0);dds.pop_back();rejected=false;
+    word(28,2);
+    {DDS cut(dds.data(),dds.size());CHECK(cut.levels.size()==1);} // a declared mip cut off: the whole levels stay
+    word(28,0);dds.pop_back();bool rejected=false;
     try{DDS truncated(dds.data(),dds.size());}catch(const Error&){rejected=true;}
     CHECK(rejected); // zero-count compatibility never permits a short base level
   }
@@ -257,6 +256,22 @@ int main(){
       const double per_value=squared/(footprint*footprint*4);
       if(quality==Quality::Fast)CHECK(per_value<3200.0);
       else CHECK(per_value<1600.0); // 2P modes must keep the fitted block tight
+    }
+    // With this range of RGB endpoints, QUANT_192 can reverse their order.
+    // A wrongly contracted block decodes green near 64 instead of 114..142.
+    {
+      std::mt19937 normals(92);
+      Pixel input[64],decoded[64];
+      for(int i=0;i<64;i++){
+        const auto green=Byte(114+normals()%29);
+        const auto blue=Byte(i<32?0:normals()%9);
+        const auto alpha=Byte(115+normals()%30);
+        input[i]={0,green,blue,alpha};
+      }
+      Byte out[16];
+      native_astc_encode_block(input,8,Quality::Fast,out);
+      CHECK(native_astc_decode_block(out,8,decoded));
+      for(const Pixel& texel:decoded)CHECK(texel.g>=100&&texel.g<=156);
     }
     // Direct BC1 four-color transfer keeps endpoints, alpha, and per-pixel
     // colors to within ASTC's 2-bit weight unquantization rounding.

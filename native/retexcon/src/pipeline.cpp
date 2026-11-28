@@ -708,19 +708,28 @@ void process_all_levels(const DDS& file,const std::vector<Level>& levels,
                      t.level_index,mip_count);
         }
       }
+    }catch(const std::bad_alloc&){failed.store(true,std::memory_order_relaxed);
+      // Preserve the typed cause without allocating while handling memory pressure.
+      std::lock_guard<std::mutex> lock(fail_lock);if(!fail)fail=std::current_exception();
     }catch(const std::exception& e){failed.store(true,std::memory_order_relaxed);
+      try {
       std::string where="DDS output";
       if(current_job!=UINT64_MAX){const TileJob& t=jobs[size_t(current_job)];
         where="DDS mip "+std::to_string(t.level_index)+" tile("+std::to_string(t.x)+","+std::to_string(t.y)+")";}
       std::lock_guard<std::mutex> lock(fail_lock);
       if(!fail)fail=std::make_exception_ptr(Error(where+": "+e.what()));
+      }catch(...){std::lock_guard<std::mutex> lock(fail_lock);if(!fail)fail=std::current_exception();}
     }catch(...){failed.store(true,std::memory_order_relaxed);
       std::lock_guard<std::mutex> lock(fail_lock);if(!fail)fail=std::current_exception();}
   };
   auto begin=std::chrono::steady_clock::now();
   if(n==1)run(0);
-  else{for(unsigned i=0;i<n;i++)pool.emplace_back(run,i);
-       for(auto& t:pool)t.join();}
+  else{
+    try{for(unsigned i=0;i<n;i++)pool.emplace_back(run,i);}
+    catch(...){failed.store(true,std::memory_order_relaxed);
+      for(auto& t:pool)t.join();throw;}
+    for(auto& t:pool)t.join();
+  }
   if(fail)std::rethrow_exception(fail);
   std::array<uint64_t,3> total{};
   uint64_t direct_accept=0,direct_fallback=0,strict_direct=0,strict_full=0,transcode_derived=0;

@@ -1,9 +1,11 @@
-// PNG -> DDS RGBA8 or DXT1 (legacy DDS_HEADER, no DX10 header).
+// PNG -> DDS RGBA8, DXT1 or DXT5 (legacy DDS_HEADER, no DX10 header).
 // Base level preserves PNG dimensions and RGBA samples without scaling.
 // Optional --mips N advertises exactly N levels, including the original.
 // By default write one additional *unadvertised* valid mip level to protect
 // against the game's legacy loader reading index N (off-by-one).
-// Downsampled levels use alpha-aware area filtering. Requires libpng.
+// Downsampled levels use alpha-aware area filtering, or with --mip-filter
+// channels an independent average of every channel (game font atlases keep an
+// outline mask in RGB under zero alpha). Requires libpng.
 
 #include <png.h>
 
@@ -350,8 +352,51 @@ void bc1_block(const std::array<std::array<unsigned char,4>,16>& pixels,
   for(int i=0;i<4;i++)output[4+i]=uint8_t(best.indices>>(i*8));
 }
 
-enum class Format{RGBA8,DXT1};
+// BC3/DXT5 alpha block: two 8-bit endpoints and 3-bit selectors. Both modes are
+// tried (8 interpolated values, or 6 plus exact 0 and 255) and the lower
+// squared error wins.
+void bc3_alpha_block(const std::array<std::array<unsigned char,4>,16>& pixels,
+                     unsigned char output[8]) {
+  int lo=255,hi=0,inner_lo=255,inner_hi=0;
+  for(auto const& p:pixels){
+    lo=std::min<int>(lo,p[3]);hi=std::max<int>(hi,p[3]);
+    if(p[3]!=0&&p[3]!=255){inner_lo=std::min<int>(inner_lo,p[3]);inner_hi=std::max<int>(inner_hi,p[3]);}
+  }
+  auto encode=[&](int a0,int a1,uint64_t* bits)->long {
+    int palette[8]{a0,a1};
+    if(a0>a1) for(int i=0;i<6;i++)palette[2+i]=((6-i)*a0+(i+1)*a1)/7;
+    else {
+      for(int i=0;i<4;i++)palette[2+i]=((4-i)*a0+(i+1)*a1)/5;
+      palette[6]=0;palette[7]=255;
+    }
+    long error=0;*bits=0;
+    for(int i=0;i<16;i++){
+      int best=0,best_error=INT32_MAX;
+      for(int j=0;j<8;j++){
+        int e=(palette[j]-pixels[i][3])*(palette[j]-pixels[i][3]);
+        if(e<best_error){best_error=e;best=j;}
+      }
+      error+=best_error;*bits|=uint64_t(best)<<(3*i);
+    }
+    return error;
+  };
+  int a0=hi,a1=lo;
+  if(a0==a1){ if(a0<255)++a0; else --a1; }
+  uint64_t bits=0;
+  long error=encode(a0,a1,&bits);
+  if(inner_lo<=inner_hi){
+    int b0=inner_lo,b1=inner_hi;
+    if(b0==b1){ if(b1<255)++b1; else --b0; }
+    uint64_t six=0;
+    if(encode(b0,b1,&six)<error){a0=b0;a1=b1;bits=six;}
+  }
+  output[0]=uint8_t(a0);output[1]=uint8_t(a1);
+  for(int i=0;i<6;i++)output[2+i]=uint8_t(bits>>(8*i));
+}
+
+enum class Format{RGBA8,DXT1,DXT5};
 enum class Flip{None,Vertical,BlockRows};
+enum class MipFilter{Alpha,Channels};
 
 // Returns the maximum legal mip count for a DDS whose last level is 1x1.
 // The caller can request any positive count up to this limit.
@@ -367,9 +412,10 @@ uint32_t maximum_mips(uint32_t width, uint32_t height) {
 
 // Area-weighted downscale from W x H to max(1,W/2) x max(1,H/2).
 // All source pixels contribute, including right/bottom edges of odd sizes.
-// RGB is averaged with premultiplied-alpha weights to avoid transparent halos;
+// RGB is averaged with premultiplied-alpha weights to avoid transparent halos
+// (MipFilter::Channels: plain area weights, RGB under zero alpha kept);
 // stored output remains straight/unassociated RGBA8.
-Image next_mip(const Image& src) {
+Image next_mip(const Image& src,MipFilter filter) {
   Image dst;
   dst.width=std::max(1u,src.width/2);
   dst.height=std::max(1u,src.height/2);
@@ -396,11 +442,13 @@ Image next_mip(const Image& src) {
           const double wa=w*p[3];
           area+=w;
           alpha+=wa;
-          for(int c=0;c<3;c++)rgb[c]+=wa*p[c];
+          const double wc=filter==MipFilter::Channels?w:wa;
+          for(int c=0;c<3;c++)rgb[c]+=wc*p[c];
         }
       }
       unsigned char* out=&dst.rgba[(size_t(y)*dst.width+x)*4];
-      for(int c=0;c<3;c++)out[c]=alpha>0?uint8_t(std::clamp(std::lround(rgb[c]/alpha),0l,255l)):0;
+      const double rgb_weight=filter==MipFilter::Channels?area:alpha;
+      for(int c=0;c<3;c++)out[c]=rgb_weight>0?uint8_t(std::clamp(std::lround(rgb[c]/rgb_weight),0l,255l)):0;
       out[3]=uint8_t(std::clamp(std::lround(alpha/area),0l,255l));
     }
   }
@@ -432,45 +480,54 @@ void write_mip(std::ofstream& stream,const Image& img,Format format,Flip flip,ui
     }
   } else {
     std::array<std::array<unsigned char,4>,16> block{};
-    unsigned char encoded[8]{};
+    unsigned char encoded[16]{};
     for(uint64_t by=0;by<block_rows;by++)for(uint64_t bx=0;bx<block_cols;bx++) {
       for(uint32_t y=0;y<4;y++)for(uint32_t x=0;x<4;x++) {
         uint32_t sx=uint32_t(std::min<uint64_t>(bx*4+x,img.width-1));
         uint32_t sy=uint32_t(std::min<uint64_t>(by*4+y,img.height-1));
         block[y*4+x]=get_pixel(sx,sy);
       }
-      bc1_block(block,alpha_threshold,encoded);
-      stream.write(reinterpret_cast<const char*>(encoded),8);
+      if(format==Format::DXT5) {
+        // Alpha block, then a four-colour BC1 block (threshold 0: no cutout).
+        bc3_alpha_block(block,encoded);
+        bc1_block(block,0,encoded+8);
+        stream.write(reinterpret_cast<const char*>(encoded),16);
+      } else {
+        bc1_block(block,alpha_threshold,encoded);
+        stream.write(reinterpret_cast<const char*>(encoded),8);
+      }
     }
   }
   if(!stream)throw std::runtime_error("failed to write mip: "+std::to_string(img.width)+"x"+std::to_string(img.height));
 }
 
 void write_dds(const fs::path& output,const Image& img,Format format,Flip flip,
-               uint8_t alpha_threshold,uint32_t mip_count,bool legacy_pad_mip) {
+               uint8_t alpha_threshold,uint32_t mip_count,bool legacy_pad_mip,
+               MipFilter filter) {
   if(mip_count<1 || mip_count>maximum_mips(img.width,img.height))
     throw std::runtime_error("invalid mip count");
+  const bool compressed=format!=Format::RGBA8;
   const uint64_t block_cols=(uint64_t(img.width)+3)/4;
   const uint64_t block_rows=(uint64_t(img.height)+3)/4;
-  const uint64_t linear_size=block_cols*block_rows*8;
-  if(format==Format::DXT1 && linear_size>UINT32_MAX)
-    throw std::runtime_error("DXT1 compressed image too large for legacy DDS header");
+  const uint64_t linear_size=block_cols*block_rows*(format==Format::DXT5?16:8);
+  if(compressed && linear_size>UINT32_MAX)
+    throw std::runtime_error("compressed image too large for legacy DDS header");
   std::ofstream stream(output,std::ios::binary|std::ios::trunc);
   if(!stream)throw std::runtime_error("cannot create DDS: "+output.string());
   std::array<unsigned char,128> header{};
   header[0]='D';header[1]='D';header[2]='S';header[3]=' ';
   write_u32le(header,4,124);
   const bool has_mips=mip_count>1;
-  const uint32_t base_flags=format==Format::DXT1?0x00081007u:0x0000100Fu;
+  const uint32_t base_flags=compressed?0x00081007u:0x0000100Fu;
   write_u32le(header,8,base_flags|(has_mips?0x00020000u:0u)); // DDSD_MIPMAPCOUNT
   write_u32le(header,12,img.height);
   write_u32le(header,16,img.width);
-  write_u32le(header,20,format==Format::DXT1?uint32_t(linear_size):img.width*4u);
+  write_u32le(header,20,compressed?uint32_t(linear_size):img.width*4u);
   write_u32le(header,28,mip_count);
   write_u32le(header,76,32);
-  if(format==Format::DXT1) {
+  if(compressed) {
     write_u32le(header,80,0x4u);         // DDPF_FOURCC
-    write_u32le(header,84,0x31545844u);  // 'DXT1'
+    write_u32le(header,84,format==Format::DXT5?0x35545844u:0x31545844u);  // 'DXT5' / 'DXT1'
   } else {
     write_u32le(header,80,0x41u);        // DDPF_RGB | DDPF_ALPHAPIXELS
     write_u32le(header,88,32);
@@ -486,7 +543,7 @@ void write_dds(const fs::path& output,const Image& img,Format format,Flip flip,
   for(uint32_t level=0; level<mip_count; ++level) {
     write_mip(stream,*current,format,flip,alpha_threshold);
     if(level+1<mip_count) {
-      downsampled=next_mip(*current);
+      downsampled=next_mip(*current,filter);
       current=&downsampled;
     }
   }
@@ -497,7 +554,7 @@ void write_dds(const fs::path& output,const Image& img,Format format,Flip flip,
     // When the last declared mip is 1x1, next_mip() repeats that 1x1 image.
     // This is not a mere size pad: valid pixel/block bytes prevent garbage
     // uploads if the buggy loader actually uses the extra level.
-    Image guard_mip=next_mip(*current);
+    Image guard_mip=next_mip(*current,filter);
     write_mip(stream,guard_mip,format,flip,alpha_threshold);
   }
   if(!stream)throw std::runtime_error("failed to write DDS: "+output.string());
@@ -514,7 +571,9 @@ int main(int argc,char** argv){
     Flip flip=Flip::None;
     uint8_t alpha_threshold=128;
     uint32_t mip_count=1; // --mips N includes original level 0
+    bool all_mips=false;
     bool linear_upsample=false;
+    MipFilter mip_filter=MipFilter::Alpha;
     for(int i=1;i<argc;i++){
       std::string arg=argv[i];
       if(arg=="--force")force=true;
@@ -529,14 +588,22 @@ int main(int argc,char** argv){
         flip=Flip::BlockRows;
       }else if(arg=="--dxt1")format=Format::DXT1;
       else if(arg=="--format"){
-        if(i+1>=argc)throw std::runtime_error("--format requires rgba8 or dxt1");
+        if(i+1>=argc)throw std::runtime_error("--format requires rgba8, dxt1 or dxt5");
         std::string f=argv[++i];
         if(f=="rgba8"||f=="rgba")format=Format::RGBA8;
         else if(f=="dxt1"||f=="bc1")format=Format::DXT1;
+        else if(f=="dxt5"||f=="bc3")format=Format::DXT5;
         else throw std::runtime_error("unknown format: "+f);
+      } else if(arg=="--mip-filter"){
+        if(i+1>=argc)throw std::runtime_error("--mip-filter requires alpha or channels");
+        std::string f=argv[++i];
+        if(f=="alpha")mip_filter=MipFilter::Alpha;
+        else if(f=="channels")mip_filter=MipFilter::Channels;
+        else throw std::runtime_error("unknown mip filter: "+f);
       } else if(arg=="--mips"){
-        if(i+1>=argc)throw std::runtime_error("--mips requires a positive total level count");
+        if(i+1>=argc)throw std::runtime_error("--mips requires a positive total level count or all");
         std::string s=argv[++i];
+        if(s=="all"){all_mips=true;continue;}
         size_t used=0;
         unsigned long long n=std::stoull(s,&used);
         if(used!=s.size()||n<1||n>UINT32_MAX)
@@ -551,9 +618,11 @@ int main(int argc,char** argv){
         alpha_threshold=uint8_t(n);
       } else if(arg=="--help"||arg=="-h"){
         std::cout << "Usage: png2dds INPUT.png [OUTPUT.dds] [options]\n"
-                  << "  --format rgba8|dxt1  DDS encoding (default rgba8)\n"
+                  << "  --format rgba8|dxt1|dxt5  DDS encoding (default rgba8)\n"
                   << "  --dxt1              Shorthand for --format dxt1\n"
-                  << "  --mips N            Advertise exactly N mip levels, including base (default 1)\n"
+                  << "  --mips N|all        Advertise exactly N mip levels, including base (default 1)\n"
+                  << "  --mip-filter alpha|channels  Alpha-weighted RGB (default) or every\n"
+                  << "                      channel averaged alone (keeps RGB under zero alpha)\n"
                   << "  --legacy-pad-mip    Append one unadvertised, valid mip (default ON)\n"
                   << "  --linear-upsample-2x  Pre-interpolate pixels to mitigate GL_NEAREST\n"
                   << "                         rendering (4x pixel data, changes dimensions)\n"
@@ -563,17 +632,17 @@ int main(int argc,char** argv){
                   << "  --alpha-threshold N BC1 cutout alpha threshold 0..255 (default 128)\n"
                   << "  --force             Replace an existing output DDS\n"
                   << "The default guard protects a legacy game loader that reads one extra mip.\n"
-                  << "Mip levels use alpha-aware area filtering; DXT1 encoding is lossy.\n";
+                  << "DXT1 and DXT5 encoding is lossy.\n";
         return 0;
       } else if(arg.empty()||arg[0]=='-')throw std::runtime_error("unknown option: "+arg);
       else if(input.empty())input=fs::path(arg);
       else if(output.empty())output=fs::path(arg);
       else throw std::runtime_error("too many filenames");
     }
-    if(input.empty())throw std::runtime_error("Usage: png2dds INPUT.png [OUTPUT.dds] --format rgba8|dxt1 [--flip-y]");
+    if(input.empty())throw std::runtime_error("Usage: png2dds INPUT.png [OUTPUT.dds] --format rgba8|dxt1|dxt5 [--flip-y]");
     if(output.empty()){
       output=input;
-      output.replace_extension(format==Format::DXT1?".dxt1.dds":".rgba.dds");
+      output.replace_extension(format==Format::DXT1?".dxt1.dds":format==Format::DXT5?".dxt5.dds":".rgba.dds");
     }
     if(fs::absolute(input).lexically_normal()==fs::absolute(output).lexically_normal())
       throw std::runtime_error("input and output paths must differ");
@@ -581,13 +650,14 @@ int main(int argc,char** argv){
     Image image=read_png(input);
     if(linear_upsample) image=linear_upsample_2x(image);
     const uint32_t max_levels=maximum_mips(image.width,image.height);
+    if(all_mips)mip_count=max_levels;
     if(mip_count>max_levels)throw std::runtime_error("--mips exceeds maximum "+
       std::to_string(max_levels)+" for "+std::to_string(image.width)+"x"+std::to_string(image.height));
     fs::path temporary=output;
     temporary+=".tmp";
     if(fs::exists(temporary))throw std::runtime_error("temp path already exists: "+temporary.string());
     try {
-      write_dds(temporary,image,format,flip,alpha_threshold,mip_count,legacy_pad_mip);
+      write_dds(temporary,image,format,flip,alpha_threshold,mip_count,legacy_pad_mip,mip_filter);
       fs::rename(temporary,output);
     }catch(...){
       std::error_code ec;
@@ -595,7 +665,7 @@ int main(int argc,char** argv){
       throw;
     }
     std::cout << output.string() << ": " << image.width << "x" << image.height
-              << (format==Format::DXT1?" DXT1/BC1 (lossy)":" RGBA8 (uncompressed)")
+              << (format==Format::DXT1?" DXT1/BC1 (lossy)":format==Format::DXT5?" DXT5/BC3 (lossy)":" RGBA8 (uncompressed)")
               << (linear_upsample?" [linear 2x pixel interpolation]":"")
               << " [mips: " << mip_count << "]"
               << (legacy_pad_mip?" [legacy guard: +1 unadvertised mip]":" [no legacy guard]")
